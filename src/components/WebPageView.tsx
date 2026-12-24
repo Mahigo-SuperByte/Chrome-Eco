@@ -89,8 +89,6 @@ export function WebPageView({
 
   const autoVm =
     !activeMirror &&
-    !youtubeTarget &&
-    !googleSearchTarget &&
     scratchTarget?.kind !== 'hub' &&
     scratchTarget?.kind !== 'embed' &&
     shouldAutoFallbackToVm(tab.url);
@@ -133,7 +131,7 @@ export function WebPageView({
   }, [googleSearchTarget?.query, scratchTarget?.kind, scratchTarget?.kind === 'embed' ? scratchTarget.projectId : '', tab.id]);
 
   useEffect(() => {
-    if (!activeMirror && (youtubeTarget || googleSearchTarget || scratchTarget?.kind === 'hub' || isDirectMode)) {
+    if (!activeMirror && (isVmMode || scratchTarget?.kind === 'hub' || isDirectMode)) {
       return;
     }
 
@@ -250,6 +248,7 @@ export function WebPageView({
   if (isVmMode) {
     return (
       <VmBrowserView
+        key={tab.id}
         tabId={tab.id}
         initialUrl={tab.url}
         fallbackReason={vmFallbackReason || (youtubeTarget ? 'youtube' : autoVm ? 'spa' : null)}
@@ -591,6 +590,19 @@ export function WebPageView({
                   <Archive className="w-3 h-3" aria-hidden="true" />
                 )}
                 {isMirroring ? 'Mirroring…' : 'Mirror'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setVmFallbackReason(null);
+                  setModeOverride('vm');
+                }}
+                title="Emulate this website inside Puppeteer Live VM with sound, clicks, downloads, and uploads"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-semibold hover:bg-[var(--surface-subtle)] whitespace-nowrap"
+                style={{ borderColor: 'var(--border)', color: 'var(--accent-ink)' }}
+              >
+                <MonitorPlay className="w-3 h-3" aria-hidden="true" />
+                Live VM
               </button>
               <button
                 type="button"

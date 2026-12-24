@@ -18,9 +18,9 @@ function makeTab(overrides: Partial<BrowserTab> = {}): BrowserTab {
   return {
     id: 't1',
     title: 'New Tab',
-    url: 'chrome://newtab',
+    url: 'eco://newtab',
     kind: 'newtab',
-    history: [{ url: 'chrome://newtab', title: 'New Tab', kind: 'newtab' }],
+    history: [{ url: 'eco://newtab', title: 'New Tab', kind: 'newtab' }],
     historyIndex: 0,
     carbonPerMin: 0.6,
     totalCarbonGrams: 0,
@@ -67,7 +67,7 @@ test('applyTreeProgress rolls over seamlessly at 100%', () => {
 });
 
 test('tickBrowserTabs hibernates background tabs automatically at 30 seconds', () => {
-  const active = makeTab({ id: 'active', url: 'chrome://newtab', carbonPerMin: 0.6 });
+  const active = makeTab({ id: 'active', url: 'eco://newtab', carbonPerMin: 0.6 });
   const bg = makeTab({
     id: 'bg',
     url: 'https://en.wikipedia.org/wiki/Reforestation',
@@ -116,11 +116,14 @@ test('hibernateTabRecord and wakeTabRecord reset idle timer correctly', () => {
 
 test('parseOmniboxInput routes internal pages, URLs, and searches', () => {
   assert.equal(parseOmniboxInput('').kind, 'newtab');
-  assert.equal(parseOmniboxInput('chrome://receipts').kind, 'receipts');
-  assert.equal(parseOmniboxInput('chrome://ecoshop').kind, 'ecoshop');
-  assert.equal(parseOmniboxInput('chrome://carbon').kind, 'carbon');
-  assert.equal(parseOmniboxInput('chrome://mirrors').kind, 'mirrors');
-  assert.equal(parseOmniboxInput('chrome://settings').kind, 'settings');
+  assert.equal(parseOmniboxInput('').url, 'eco://newtab');
+  assert.equal(parseOmniboxInput('eco://receipts').kind, 'receipts');
+  assert.equal(parseOmniboxInput('eco://receipts').url, 'eco://receipts');
+  assert.equal(parseOmniboxInput('chrome://receipts').url, 'eco://receipts');
+  assert.equal(parseOmniboxInput('eco://ecoshop').kind, 'ecoshop');
+  assert.equal(parseOmniboxInput('eco://carbon').kind, 'carbon');
+  assert.equal(parseOmniboxInput('eco://mirrors').kind, 'mirrors');
+  assert.equal(parseOmniboxInput('eco://settings').kind, 'settings');
 
   const urlNav = parseOmniboxInput('trees.org/projects');
   assert.equal(urlNav.kind, 'webpage');
@@ -129,7 +132,7 @@ test('parseOmniboxInput routes internal pages, URLs, and searches', () => {
   const searchNav = parseOmniboxInput('reforestation kenya');
   assert.equal(searchNav.kind, 'search');
   assert.equal(searchNav.query, 'reforestation kenya');
-  assert.equal(searchNav.url, 'chrome://search?q=reforestation%20kenya');
+  assert.equal(searchNav.url, 'eco://search?q=reforestation%20kenya');
 });
 
 test('estimateTabCarbonPerMin rewards ad blocking with lower carbon burn', () => {

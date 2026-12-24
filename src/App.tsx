@@ -64,7 +64,7 @@ function createTab(
     backgroundIdleSeconds: 0,
     activeSeconds: 0,
     isGreenVerified: true,
-    greenBadgeLabel: entry.url.startsWith('chrome://') ? 'Chrome Eco Built-in' : 'Verified Sustainable',
+    greenBadgeLabel: entry.url.startsWith('eco://') ? 'Chrome Eco Built-in' : 'Verified Sustainable',
     domain: extractDomain(entry.url),
     ...overrides,
   };
@@ -72,7 +72,7 @@ function createTab(
 
 function createInitialTabs(adBlockerEnabled: boolean): BrowserTab[] {
   return [
-    createTab('tab-home', { url: 'chrome://newtab', title: 'New Tab', kind: 'newtab' }, adBlockerEnabled, {
+    createTab('tab-home', { url: 'eco://newtab', title: 'New Tab', kind: 'newtab' }, adBlockerEnabled, {
       totalCarbonGrams: 0.08,
       activeSeconds: 18,
     }),
@@ -104,10 +104,18 @@ function loadInitialState(): PersistedState {
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<PersistedState>;
       if (parsed.tabs && parsed.tabs.length > 0 && parsed.impact && parsed.settings) {
-        const activeExists = parsed.tabs.some((t) => t.id === parsed.activeTabId);
+        const migrateUrl = (u: string) => u.replace(/^chrome:\/\//i, 'eco://');
+        const migratedTabs = parsed.tabs.map((t) => ({
+          ...t,
+          url: migrateUrl(t.url),
+          history: Array.isArray(t.history)
+            ? t.history.map((h) => ({ ...h, url: migrateUrl(h.url) }))
+            : t.history,
+        }));
+        const activeExists = migratedTabs.some((t) => t.id === parsed.activeTabId);
         return {
-          tabs: parsed.tabs,
-          activeTabId: activeExists ? (parsed.activeTabId as string) : parsed.tabs[0].id,
+          tabs: migratedTabs,
+          activeTabId: activeExists ? (parsed.activeTabId as string) : migratedTabs[0].id,
           impact: parsed.impact,
           settings: { ...DEFAULT_SETTINGS, ...parsed.settings },
         };
@@ -138,7 +146,7 @@ export default function App() {
   const [omniboxValue, setOmniboxValue] = useState<string>(
     () =>
       initialRef.current?.tabs.find((t) => t.id === initialRef.current?.activeTabId)?.url ??
-      'chrome://newtab',
+      'eco://newtab',
   );
   const [toast, setToast] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
@@ -294,11 +302,11 @@ export default function App() {
             isGreenVerified:
               options?.isGreenVerified ??
               knownGreen?.isGreenVerified ??
-              entry.url.startsWith('chrome://'),
+              entry.url.startsWith('eco://'),
             greenBadgeLabel:
               options?.badgeLabel ??
               knownGreen?.greenBadgeLabel ??
-              (entry.url.startsWith('chrome://') ? 'Chrome Eco Built-in' : 'Eco Shield Protected'),
+              (entry.url.startsWith('eco://') ? 'Chrome Eco Built-in' : 'Eco Shield Protected'),
             domain: extractDomain(entry.url),
           };
         }),
@@ -444,7 +452,7 @@ export default function App() {
     const newId = `tab-${Date.now()}`;
     const tab = createTab(
       newId,
-      { url: 'chrome://newtab', title: 'New Tab', kind: 'newtab' },
+      { url: 'eco://newtab', title: 'New Tab', kind: 'newtab' },
       settings.adBlockerEnabled,
     );
     setTabs((prev) => [...prev, tab]);
@@ -479,7 +487,7 @@ export default function App() {
       if (prev.length === 1) {
         const fresh = createTab(
           `tab-${Date.now()}`,
-          { url: 'chrome://newtab', title: 'New Tab', kind: 'newtab' },
+          { url: 'eco://newtab', title: 'New Tab', kind: 'newtab' },
           settings.adBlockerEnabled,
         );
         setActiveTabId(fresh.id);
@@ -626,7 +634,7 @@ export default function App() {
     setImpact(INITIAL_IMPACT);
     setTabs(freshTabs);
     setActiveTabId(freshTabs[0].id);
-    setOmniboxValue('chrome://newtab');
+    setOmniboxValue('eco://newtab');
     showToast('Chrome Eco reset to starting state');
   };
 
@@ -669,8 +677,8 @@ export default function App() {
             tabs={tabs}
             onSearch={(q) => handleOmniboxSubmit(q)}
             onNavigate={handleOmniboxSubmit}
-            onOpenCarbonMonitor={() => handleOmniboxSubmit('chrome://carbon')}
-            onOpenReceipts={() => handleOmniboxSubmit('chrome://receipts')}
+            onOpenCarbonMonitor={() => handleOmniboxSubmit('eco://carbon')}
+            onOpenReceipts={() => handleOmniboxSubmit('eco://receipts')}
             onSimulateAdBlocks={(count) => creditAdBlocks(count, 'Ad shield demo')}
           />
         )}
@@ -726,13 +734,14 @@ export default function App() {
 
         {activeTab.kind === 'webpage' && (
           <WebPageView
+            key={activeTab.id}
             tab={activeTab}
             impact={impact}
             settings={settings}
             reloadNonce={reloadNonce}
             initialMirror={activeMirrorsByTab[activeTab.id] ?? null}
             onSetActiveMirror={setActiveMirrorForTab}
-            onOpenMirrorsLibrary={() => handleOmniboxSubmit('chrome://mirrors')}
+            onOpenMirrorsLibrary={() => handleOmniboxSubmit('eco://mirrors')}
             onNotify={showToast}
             onNavigateInTab={(url, title) => {
               setActiveMirrorForTab(activeTab.id, null);

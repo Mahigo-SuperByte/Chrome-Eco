@@ -215,7 +215,7 @@ export function BrowserChrome({
         {/* Channel name quiet label */}
         <button
           type="button"
-          onClick={() => onNavigateInternal('chrome://settings')}
+          onClick={() => onNavigateInternal('eco://settings')}
           className="hidden md:flex items-center gap-1.5 mb-1.5 px-2 py-1 rounded-md text-[11px] font-medium whitespace-nowrap shrink-0 hover:bg-black/5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
           style={{ color: 'var(--ink-secondary)' }}
           title="Switch release channel"
@@ -396,7 +396,7 @@ export function BrowserChrome({
                     type="button"
                     onClick={() => {
                       setShieldOpen(false);
-                      onNavigateInternal('chrome://carbon');
+                      onNavigateInternal('eco://carbon');
                     }}
                     className="w-full py-1.5 text-xs font-medium underline-offset-2 hover:underline"
                     style={{ color: 'var(--accent-ink)' }}
@@ -411,7 +411,7 @@ export function BrowserChrome({
           {/* Tree Counter chip matching screenshot */}
           <button
             type="button"
-            onClick={() => onNavigateInternal('chrome://receipts')}
+            onClick={() => onNavigateInternal('eco://receipts')}
             aria-label={`${formatNumber(impact.treesPlanted)} trees planted. Open monthly financial receipts`}
             className="flex items-center gap-1.5 h-[30px] px-3 rounded-full text-[12.5px] font-semibold tabular-nums whitespace-nowrap shrink-0 transition-colors hover:brightness-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
             style={{
@@ -452,12 +452,12 @@ export function BrowserChrome({
                   Chrome Eco Pages
                 </div>
                 {[
-                  { label: 'New Tab', url: 'chrome://newtab' },
-                  { label: 'Tab Carbon & Hibernation', url: 'chrome://carbon' },
-                  { label: 'Website Mirrors', url: 'chrome://mirrors' },
-                  { label: 'Monthly Financial Receipts', url: 'chrome://receipts' },
-                  { label: 'EcoShop Tree-Back', url: 'chrome://ecoshop' },
-                  { label: 'Settings', url: 'chrome://settings' },
+                  { label: 'New Tab', url: 'eco://newtab' },
+                  { label: 'Tab Carbon & Hibernation', url: 'eco://carbon' },
+                  { label: 'Website Mirrors', url: 'eco://mirrors' },
+                  { label: 'Monthly Financial Receipts', url: 'eco://receipts' },
+                  { label: 'EcoShop Tree-Back', url: 'eco://ecoshop' },
+                  { label: 'Settings', url: 'eco://settings' },
                 ].map((item) => (
                   <button
                     key={item.url}

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,6 +7,8 @@ import type { WebSocket } from 'ws';
 import {
   encodeVmAudioFrame,
   encodeVmVideoFrame,
+  isValidVmId,
+  sanitizeVmFilename,
   VM_SPECIAL_KEY_CODES,
   type VmClientCommand,
 } from '../src/utils/vmUtils.ts';
@@ -30,6 +33,35 @@ export interface VmStatusPayload {
   height: number;
 }
 
+export interface VmDownloadPayload {
+  type: 'vm:download';
+  downloadId: string;
+  filename: string;
+  bytes: number;
+  url: string;
+}
+
+export interface VmFileChooserPayload {
+  type: 'vm:file-chooser';
+  chooserId: string;
+  multiple: boolean;
+  accept: string;
+}
+
+export interface VmFileUploadedPayload {
+  type: 'vm:file-uploaded';
+  chooserId: string;
+  filenames: string[];
+}
+
+export interface VmDownloadRecord {
+  id: string;
+  filePath: string;
+  filename: string;
+  bytes: number;
+  createdAt: number;
+}
+
 export type AssertPublicUrlFn = (rawUrl: string) => Promise<URL>;
 
 const VM_WIDTH = 1280;
@@ -37,6 +69,12 @@ const VM_HEIGHT = 720;
 const MAX_CONCURRENT_SESSIONS = 3;
 const DISCONNECT_GRACE_MS = 45_000;
 const MAX_IDLE_SESSION_MS = 5 * 60_000;
+const MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024;
+const MAX_UPLOAD_TOTAL_BYTES = 20 * 1024 * 1024;
+const MAX_UPLOAD_FILES = 10;
+const DOWNLOAD_TTL_MS = 15 * 60_000;
+const MAX_STORED_DOWNLOADS = 40;
+export const VM_FILES_ROOT = path.resolve(os.tmpdir(), 'chrome-eco-vm-files');
 
 /**
  * Injected into every page & iframe inside the Puppeteer VM via CDP evaluateOnNewDocument.
@@ -48,6 +86,10 @@ const MAX_IDLE_SESSION_MS = 5 * 60_000;
  */
 const VM_AUDIO_CAPTURE_SCRIPT = `
 (() => {
+  try {
+    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+  } catch {}
+
   if (window.__ecoVmAudioInstalled) return;
   window.__ecoVmAudioInstalled = true;
 
@@ -56,6 +98,8 @@ const VM_AUDIO_CAPTURE_SCRIPT = `
   const trackedContexts = new Set();
   const hookedNodes = new WeakSet();
   const hookedMedia = new WeakSet();
+  // Strong global keep-alive prevents Chromium GC from stopping ScriptProcessorNode callbacks
+  const keepAlive = (window.__ecoVmKeepAlive = window.__ecoVmKeepAlive || []);
   let audioEnabled = true;
   let vmVolume = 1;
   let mediaCtx = null;
@@ -73,15 +117,16 @@ const VM_AUDIO_CAPTURE_SCRIPT = `
     if (!audioEnabled || typeof window.__ecoVmAudioPcm !== 'function') return;
     if (!input || !input.length) return;
 
-    // Peak/RMS gate to save bandwidth during pure digital silence
+    // Peak gate skips pure digital zero without cutting soft music/dialogue
     let peak = 0;
-    for (let i = 0; i < input.length; i += 8) {
+    for (let i = 0; i < input.length; i += 4) {
       const a = Math.abs(input[i]);
       if (a > peak) peak = a;
     }
-    if (peak < 0.0005) return;
+    if (peak < 0.0001) return;
 
-    const ratio = inRate / TARGET_RATE;
+    const rate = inRate || 48000;
+    const ratio = rate / TARGET_RATE;
     const outLen = Math.max(1, Math.floor(input.length / ratio));
     const pcm16 = new Int16Array(outLen);
     for (let i = 0; i < outLen; i++) {
@@ -98,8 +143,11 @@ const VM_AUDIO_CAPTURE_SCRIPT = `
     } catch {}
   }
 
+  const OrigAudioCtx = window.AudioContext || window.webkitAudioContext;
+  const origConnect = window.AudioNode && window.AudioNode.prototype.connect;
+
   function attachTapToContext(ctx) {
-    if (!ctx || trackedContexts.has(ctx)) return;
+    if (!ctx || trackedContexts.has(ctx) || !origConnect) return;
     trackedContexts.add(ctx);
     try {
       const tap = ctx.createGain();
@@ -110,6 +158,7 @@ const VM_AUDIO_CAPTURE_SCRIPT = `
       hookedNodes.add(tap);
       hookedNodes.add(proc);
       hookedNodes.add(silent);
+      keepAlive.push(ctx, tap, proc, silent);
 
       proc.onaudioprocess = (event) => {
         const ch0 = event.inputBuffer.getChannelData(0);
@@ -129,13 +178,12 @@ const VM_AUDIO_CAPTURE_SCRIPT = `
       origConnect.call(proc, silent);
       origConnect.call(silent, ctx.destination);
       ctx.__ecoVmTap = tap;
+      ctx.__ecoVmProc = proc;
     } catch {}
   }
 
   function getMediaCaptureContext() {
-    if (!mediaCtx) {
-      const Ctx = window.AudioContext || window.webkitAudioContext;
-      if (!Ctx) return null;
+    if (!mediaCtx && OrigAudioCtx) {
       try {
         mediaCtx = new OrigAudioCtx();
         attachTapToContext(mediaCtx);
@@ -149,26 +197,41 @@ const VM_AUDIO_CAPTURE_SCRIPT = `
     return mediaCtx;
   }
 
+  function isCrossOriginOpaqueMedia(el) {
+    try {
+      const src = el.currentSrc || el.src || '';
+      if (!src || src.startsWith('blob:') || src.startsWith('data:')) return false;
+      const u = new URL(src, location.href);
+      return u.origin !== location.origin && !el.crossOrigin;
+    } catch {
+      return false;
+    }
+  }
+
   function hookMediaElement(el) {
     if (!el || hookedMedia.has(el)) return;
     hookedMedia.add(el);
     try {
-      if (audioEnabled && el.muted) {
+      if (audioEnabled && el.muted && !el.__ecoVmInitUnmuted) {
         el.muted = false;
+        el.__ecoVmInitUnmuted = true;
       }
       const ctx = getMediaCaptureContext();
-      if (!ctx || !ctx.__ecoVmTap) return;
+      if (!ctx || !ctx.__ecoVmTap || !origConnect) return;
 
-      const tryAttachStream = () => {
+      const tryCaptureStream = () => {
         try {
           const fn = el.captureStream || el.mozCaptureStream;
           if (typeof fn === 'function') {
             const stream = fn.call(el);
             const audioTracks = stream && typeof stream.getAudioTracks === 'function' ? stream.getAudioTracks() : [];
-            if (audioTracks.length > 0) {
+            if (audioTracks.length > 0 && !el.__ecoVmStreamSrc) {
               const src = ctx.createMediaStreamSource(stream);
               hookedNodes.add(src);
+              keepAlive.push(stream, src);
               origConnect.call(src, ctx.__ecoVmTap);
+              el.__ecoVmStreamSrc = src;
+              el.__ecoVmStreamAttached = true;
               return true;
             }
           }
@@ -176,29 +239,34 @@ const VM_AUDIO_CAPTURE_SCRIPT = `
         return false;
       };
 
-      if (!tryAttachStream()) {
-        el.addEventListener('playing', () => {
-          if (!el.__ecoVmStreamAttached) {
-            el.__ecoVmStreamAttached = tryAttachStream();
-            if (!el.__ecoVmStreamAttached) {
-              try {
-                const mediaSrc = ctx.createMediaElementSource(el);
-                hookedNodes.add(mediaSrc);
-                origConnect.call(mediaSrc, ctx.__ecoVmTap);
-                origConnect.call(mediaSrc, ctx.destination);
-                el.__ecoVmStreamAttached = true;
-              } catch {}
-            }
-          }
-        }, { passive: true });
-      } else {
-        el.__ecoVmStreamAttached = true;
-      }
+      const attachElementSource = () => {
+        if (el.__ecoVmElementSrc || el.__ecoVmStreamAttached) return true;
+        if (isCrossOriginOpaqueMedia(el) && tryCaptureStream()) return true;
+        try {
+          const mediaSrc = ctx.createMediaElementSource(el);
+          hookedNodes.add(mediaSrc);
+          keepAlive.push(mediaSrc);
+          origConnect.call(mediaSrc, ctx.__ecoVmTap);
+          origConnect.call(mediaSrc, ctx.destination);
+          el.__ecoVmElementSrc = mediaSrc;
+          el.__ecoVmStreamAttached = true;
+          return true;
+        } catch {
+          return tryCaptureStream();
+        }
+      };
+
+      attachElementSource();
+      el.addEventListener('play', () => {
+        if (mediaCtx && mediaCtx.state === 'suspended') mediaCtx.resume().catch(() => {});
+        attachElementSource();
+      }, { passive: true });
+      el.addEventListener('playing', () => {
+        if (mediaCtx && mediaCtx.state === 'suspended') mediaCtx.resume().catch(() => {});
+        attachElementSource();
+      }, { passive: true });
     } catch {}
   }
-
-  const OrigAudioCtx = window.AudioContext || window.webkitAudioContext;
-  const origConnect = window.AudioNode && window.AudioNode.prototype.connect;
 
   if (OrigAudioCtx && origConnect) {
     const WrappedAudioCtx = function(...args) {
@@ -255,6 +323,7 @@ const VM_AUDIO_CAPTURE_SCRIPT = `
     const observer = new MutationObserver(() => scanMedia());
     observer.observe(document.documentElement || document, { childList: true, subtree: true });
   } catch {}
+  setInterval(scanMedia, 900);
 
   window.__ecoVmSetAudioState = (enabled, volume) => {
     audioEnabled = Boolean(enabled);
@@ -270,7 +339,10 @@ const VM_AUDIO_CAPTURE_SCRIPT = `
       document.querySelectorAll('video, audio').forEach((el) => {
         hookMediaElement(el);
         try {
-          if (el.muted) el.muted = false;
+          if (el.muted && !el.__ecoVmInitUnmuted) {
+            el.muted = false;
+            el.__ecoVmInitUnmuted = true;
+          }
         } catch {}
       });
     }
@@ -330,12 +402,14 @@ export function findChromiumExecutable(): string | null {
   }
 
   const searchRoots = [
+    process.env.PUPPETEER_CACHE_DIR,
     '/ms-playwright',
     '/opt/render/.cache/puppeteer',
+    path.join(os.tmpdir(), 'chrome-eco-browsers'),
     path.join(os.homedir(), '.cache', 'puppeteer'),
     path.join(os.homedir(), '.cache', 'ms-playwright'),
     path.join(process.cwd(), '.cache', 'puppeteer'),
-  ];
+  ].filter((x): x is string => Boolean(x && x.trim()));
 
   const fullNames = new Set(['chrome', 'chromium', 'chrome-linux64']);
   const shellNames = new Set(['chrome-headless-shell']);
@@ -354,11 +428,54 @@ export function findChromiumExecutable(): string | null {
   return null;
 }
 
+let chromiumInstallPromise: Promise<string | null> | null = null;
+
+async function ensureChromiumExecutable(onStatus?: (msg: string) => void): Promise<string | null> {
+  const existing = findChromiumExecutable();
+  if (existing) return existing;
+
+  if (!chromiumInstallPromise) {
+    chromiumInstallPromise = (async () => {
+      try {
+        onStatus?.('First-time cloud setup: downloading Chromium runtime for Live VM…');
+        const browsers = await import('@puppeteer/browsers');
+        const platform = browsers.detectBrowserPlatform();
+        if (!platform) return null;
+        const cacheDir =
+          process.env.PUPPETEER_CACHE_DIR?.trim() || path.join(os.tmpdir(), 'chrome-eco-browsers');
+        fs.mkdirSync(cacheDir, { recursive: true });
+        const buildId = await browsers.resolveBuildId(
+          browsers.Browser.CHROMEHEADLESSSHELL,
+          platform,
+          browsers.BrowserTag.STABLE,
+        );
+        const installed = await browsers.install({
+          browser: browsers.Browser.CHROMEHEADLESSSHELL,
+          buildId,
+          cacheDir,
+          platform,
+        });
+        if (installed.executablePath && fs.existsSync(installed.executablePath)) {
+          return installed.executablePath;
+        }
+      } catch {
+        // fallback to findChromiumExecutable scan below
+      }
+      return findChromiumExecutable();
+    })().finally(() => {
+      chromiumInstallPromise = null;
+    });
+  }
+
+  return chromiumInstallPromise;
+}
+
 class VmSession {
   readonly id: string;
   private browser: Browser | null = null;
   private page: Page | null = null;
   private cdp: CDPSession | null = null;
+  private browserCdp: CDPSession | null = null;
   private clients = new Set<WebSocket>();
   private audioEnabled = true;
   private audioVolume = 1;
@@ -368,12 +485,37 @@ class VmSession {
   private currentUrl = '';
   private currentTitle = '';
   private loading = false;
+  private readonly sessionDir: string;
+  private readonly downloadsDir: string;
+  private readonly uploadsDir: string;
+  private pendingDownloads = new Map<string, { url: string; suggestedFilename: string }>();
+  private pendingChoosers = new Map<
+    string,
+    { backendNodeId: number; multiple: boolean; accept: string; createdAt: number }
+  >();
   private readonly assertPublicUrl: AssertPublicUrlFn;
+  private readonly onDownloadReady: (record: VmDownloadRecord) => void;
   private readonly onDestroy: (id: string) => void;
 
-  constructor(id: string, assertPublicUrl: AssertPublicUrlFn, onDestroy: (id: string) => void) {
+  constructor(
+    id: string,
+    assertPublicUrl: AssertPublicUrlFn,
+    onDownloadReady: (record: VmDownloadRecord) => void,
+    onDestroy: (id: string) => void,
+  ) {
+    if (!isValidVmId(id)) {
+      throw new Error('Invalid VM session identifier.');
+    }
     this.id = id;
+    const baseDir = path.resolve(VM_FILES_ROOT, id);
+    if (!baseDir.startsWith(VM_FILES_ROOT + path.sep)) {
+      throw new Error('Invalid VM workspace path.');
+    }
+    this.sessionDir = baseDir;
+    this.downloadsDir = path.resolve(baseDir, 'downloads');
+    this.uploadsDir = path.resolve(baseDir, 'uploads');
     this.assertPublicUrl = assertPublicUrl;
+    this.onDownloadReady = onDownloadReady;
     this.onDestroy = onDestroy;
   }
 
@@ -401,7 +543,15 @@ class VmSession {
     return this.clients.size === 0 && now - this.lastActivity > MAX_IDLE_SESSION_MS;
   }
 
-  private broadcastJson(payload: VmMetaPayload | VmStatusPayload | { type: 'vm:pong' }) {
+  private broadcastJson(
+    payload:
+      | VmMetaPayload
+      | VmStatusPayload
+      | VmDownloadPayload
+      | VmFileChooserPayload
+      | VmFileUploadedPayload
+      | { type: 'vm:pong' },
+  ) {
     const text = JSON.stringify(payload);
     for (const client of this.clients) {
       if (client.readyState === 1) {
@@ -457,9 +607,48 @@ class VmSession {
     }
   }
 
+  async emitSnapshotTo(ws: WebSocket) {
+    if (this.closed || ws.readyState !== 1) return;
+    try {
+      ws.send(
+        JSON.stringify({
+          type: 'vm:status',
+          state: this.loading ? 'navigating' : this.page ? 'ready' : 'starting',
+          message: this.loading ? `Loading ${this.currentUrl}…` : 'Live Chromium VM ready',
+          audioEnabled: this.audioEnabled,
+          audioBackend: 'webaudio-bridge',
+          width: VM_WIDTH,
+          height: VM_HEIGHT,
+        } satisfies VmStatusPayload),
+      );
+      await this.emitMeta();
+      if (this.cdp && this.page && !this.closed && ws.readyState === 1) {
+        const snap = (await this.cdp
+          .send('Page.captureScreenshot', { format: 'jpeg', quality: 74 })
+          .catch(() => null)) as { data?: string } | null;
+        if (snap?.data && ws.readyState === 1) {
+          ws.send(encodeVmVideoFrame(Buffer.from(snap.data, 'base64')), { binary: true });
+        }
+      }
+      await this.syncAudioStateToPage();
+    } catch {
+      // ignore closed socket on reattach
+    }
+  }
+
   async start(initialUrl: string) {
     const safeUrl = (await this.assertPublicUrl(initialUrl)).toString();
-    const executablePath = findChromiumExecutable();
+    const executablePath = await ensureChromiumExecutable((msg) => {
+      this.broadcastJson({
+        type: 'vm:status',
+        state: 'starting',
+        message: msg,
+        audioEnabled: this.audioEnabled,
+        audioBackend: 'webaudio-bridge',
+        width: VM_WIDTH,
+        height: VM_HEIGHT,
+      });
+    });
     if (!executablePath) {
       this.broadcastJson({
         type: 'vm:status',
@@ -485,6 +674,9 @@ class VmSession {
       height: VM_HEIGHT,
     });
 
+    fs.mkdirSync(this.downloadsDir, { recursive: true });
+    fs.mkdirSync(this.uploadsDir, { recursive: true });
+
     this.browser = await puppeteer.launch({
       executablePath,
       headless: true,
@@ -494,6 +686,8 @@ class VmSession {
         '--disable-setuid-sandbox',
         '--disable-dev-shm-usage',
         '--disable-gpu-sandbox',
+        '--disable-blink-features=AutomationControlled',
+        '--lang=en-US,en',
         '--autoplay-policy=no-user-gesture-required',
         '--use-fake-ui-for-media-stream',
         '--disable-audio-output',
@@ -515,9 +709,27 @@ class VmSession {
     await this.page.setViewport({ width: VM_WIDTH, height: VM_HEIGHT, deviceScaleFactor: 1 });
     await this.page.setUserAgent(
       'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      {
+        architecture: 'x86',
+        bitness: '64',
+        brands: [
+          { brand: 'Google Chrome', version: '131' },
+          { brand: 'Chromium', version: '131' },
+          { brand: 'Not_A Brand', version: '24' },
+        ],
+        fullVersionList: [
+          { brand: 'Google Chrome', version: '131.0.6778.86' },
+          { brand: 'Chromium', version: '131.0.6778.86' },
+          { brand: 'Not_A Brand', version: '24.0.0.0' },
+        ],
+        mobile: false,
+        model: '',
+        platform: 'Linux',
+        platformVersion: '6.5.0',
+      },
     );
 
-    // Expose live PCM audio bridge binding before any page loads (bypasses CSP, works in iframes!)
+    // Expose live PCM audio bridge binding before any page loads (bypasses CSP, works in iframes)
     await this.page.exposeFunction('__ecoVmAudioPcm', (base64Pcm: string, sampleRate: number) => {
       if (!this.audioEnabled || this.closed || typeof base64Pcm !== 'string') return;
       if (base64Pcm.length > 64_000) return;
@@ -543,6 +755,10 @@ class VmSession {
         this.currentUrl = frame.url();
         void this.emitMeta();
       }
+      void this.syncAudioStateToPage();
+    });
+    this.page.on('frameattached', () => {
+      void this.syncAudioStateToPage();
     });
     this.page.on('popup', async (popup) => {
       // Keep popups inside the same VM tab so users never lose windows
@@ -557,7 +773,109 @@ class VmSession {
       }
     });
 
+    this.browserCdp = await this.browser.target().createCDPSession();
+    await this.browserCdp.send('Browser.setDownloadBehavior', {
+      behavior: 'allowAndName',
+      downloadPath: this.downloadsDir,
+      eventsEnabled: true,
+    });
+    this.browserCdp.on('Browser.downloadWillBegin', (ev: { guid: string; url: string; suggestedFilename?: string }) => {
+      this.pendingDownloads.set(ev.guid, {
+        url: ev.url || '',
+        suggestedFilename: sanitizeVmFilename(ev.suggestedFilename || 'download.bin'),
+      });
+    });
+    this.browserCdp.on(
+      'Browser.downloadProgress',
+      (ev: { guid: string; state: string; totalBytes?: number; receivedBytes?: number; filePath?: string }) => {
+        if (ev.state === 'canceled') {
+          this.pendingDownloads.delete(ev.guid);
+          return;
+        }
+        if (ev.state !== 'completed') return;
+
+        const info = this.pendingDownloads.get(ev.guid);
+        this.pendingDownloads.delete(ev.guid);
+
+        const candidatePath = path.resolve(ev.filePath || path.join(this.downloadsDir, path.basename(ev.guid)));
+        if (!candidatePath.startsWith(this.downloadsDir + path.sep) || !fs.existsSync(candidatePath)) {
+          return;
+        }
+        const stat = fs.statSync(candidatePath);
+        if (!stat.isFile() || stat.size > MAX_DOWNLOAD_BYTES) {
+          fs.rmSync(candidatePath, { force: true });
+          return;
+        }
+
+        const downloadId = crypto.randomUUID().toLowerCase();
+        const filename = info?.suggestedFilename || 'download.bin';
+        this.onDownloadReady({
+          id: downloadId,
+          filePath: candidatePath,
+          filename,
+          bytes: stat.size,
+          createdAt: Date.now(),
+        });
+        this.broadcastJson({
+          type: 'vm:download',
+          downloadId,
+          filename,
+          bytes: stat.size,
+          url: info?.url || '',
+        });
+      },
+    );
+
     this.cdp = await this.page.target().createCDPSession();
+    await this.cdp.send('DOM.enable');
+    await this.cdp.send('Page.enable');
+    await this.cdp.send('Page.setInterceptFileChooserDialog', { enabled: true });
+
+    this.cdp.on(
+      'Page.fileChooserOpened',
+      async (ev: { frameId?: string; mode?: 'selectSingle' | 'selectMultiple'; backendNodeId?: number }) => {
+        if (this.closed || !this.cdp || typeof ev.backendNodeId !== 'number') return;
+
+        let accept = '';
+        try {
+          const desc = (await this.cdp.send('DOM.describeNode', { backendNodeId: ev.backendNodeId })) as {
+            node?: { attributes?: string[] };
+          };
+          const attrs = desc?.node?.attributes ?? [];
+          for (let i = 0; i < attrs.length - 1; i += 2) {
+            if (attrs[i].toLowerCase() === 'accept') {
+              accept = attrs[i + 1] || '';
+              break;
+            }
+          }
+        } catch {
+          accept = '';
+        }
+
+        // Keep chooser map bounded
+        if (this.pendingChoosers.size >= 10) {
+          const oldest = this.pendingChoosers.keys().next().value;
+          if (oldest) this.pendingChoosers.delete(oldest);
+        }
+
+        const chooserId = crypto.randomUUID().toLowerCase();
+        const multiple = ev.mode === 'selectMultiple';
+        this.pendingChoosers.set(chooserId, {
+          backendNodeId: ev.backendNodeId,
+          multiple,
+          accept,
+          createdAt: Date.now(),
+        });
+
+        this.broadcastJson({
+          type: 'vm:file-chooser',
+          chooserId,
+          multiple,
+          accept,
+        });
+      },
+    );
+
     this.cdp.on('Page.screencastFrame', (frame: { data: string; sessionId: number }) => {
       if (this.closed || !this.cdp) return;
       this.cdp.send('Page.screencastFrameAck', { sessionId: frame.sessionId }).catch(() => {});
@@ -699,6 +1017,11 @@ class VmSession {
       return;
     }
 
+    if (cmd.type === 'vm:file-chooser-cancel') {
+      this.pendingChoosers.delete(cmd.chooserId);
+      return;
+    }
+
     if (!this.page || !this.cdp) return;
 
     if (cmd.type === 'vm:navigate') {
@@ -807,6 +1130,69 @@ class VmSession {
     }
   }
 
+  async submitUploadedFiles(
+    chooserId: string,
+    files: Array<{ name: string; buffer: Buffer }>,
+  ): Promise<string[]> {
+    if (this.closed || !this.cdp) {
+      throw new Error('VM session is closed.');
+    }
+    const chooser = this.pendingChoosers.get(chooserId);
+    if (!chooser) {
+      throw new Error('File chooser request expired or was not found.');
+    }
+    if (files.length === 0) {
+      throw new Error('Please choose at least one file to import.');
+    }
+    if (files.length > MAX_UPLOAD_FILES) {
+      throw new Error(`At most ${MAX_UPLOAD_FILES} files can be imported at once.`);
+    }
+    if (!chooser.multiple && files.length > 1) {
+      throw new Error('This file input accepts only a single file.');
+    }
+
+    let totalBytes = 0;
+    for (const f of files) {
+      totalBytes += f.buffer.byteLength;
+      if (totalBytes > MAX_UPLOAD_TOTAL_BYTES) {
+        throw new Error('Imported files exceed the 20 MB upload cap.');
+      }
+    }
+
+    fs.mkdirSync(this.uploadsDir, { recursive: true });
+    const batchDir = path.resolve(this.uploadsDir, chooserId);
+    if (!batchDir.startsWith(this.uploadsDir + path.sep)) {
+      throw new Error('Invalid upload path.');
+    }
+    fs.mkdirSync(batchDir, { recursive: true });
+
+    const writtenPaths: string[] = [];
+    const filenames: string[] = [];
+    for (let i = 0; i < files.length; i += 1) {
+      const safeName = sanitizeVmFilename(files[i].name, `upload-${i + 1}.bin`);
+      const targetPath = path.resolve(batchDir, safeName);
+      if (!targetPath.startsWith(batchDir + path.sep)) {
+        throw new Error('Invalid file path.');
+      }
+      fs.writeFileSync(targetPath, files[i].buffer);
+      writtenPaths.push(targetPath);
+      filenames.push(safeName);
+    }
+
+    this.pendingChoosers.delete(chooserId);
+    await this.cdp.send('DOM.setFileInputFiles', {
+      files: writtenPaths,
+      backendNodeId: chooser.backendNodeId,
+    });
+    this.lastActivity = Date.now();
+    this.broadcastJson({
+      type: 'vm:file-uploaded',
+      chooserId,
+      filenames,
+    });
+    return filenames;
+  }
+
   async close() {
     if (this.closed) return;
     this.closed = true;
@@ -814,6 +1200,8 @@ class VmSession {
       clearTimeout(this.closeTimer);
       this.closeTimer = null;
     }
+    this.pendingChoosers.clear();
+    this.pendingDownloads.clear();
     this.broadcastJson({
       type: 'vm:status',
       state: 'closed',
@@ -833,6 +1221,7 @@ class VmSession {
     try {
       await this.cdp?.send('Page.stopScreencast').catch(() => {});
       await this.cdp?.detach().catch(() => {});
+      await this.browserCdp?.detach().catch(() => {});
     } catch {
       // ignore
     }
@@ -841,7 +1230,16 @@ class VmSession {
     } catch {
       // ignore
     }
+    // Remove upload staging files immediately; completed downloads remain valid until TTL expiry
+    try {
+      if (fs.existsSync(this.uploadsDir)) {
+        fs.rmSync(this.uploadsDir, { recursive: true, force: true });
+      }
+    } catch {
+      // ignore cleanup error
+    }
     this.cdp = null;
+    this.browserCdp = null;
     this.page = null;
     this.browser = null;
     this.onDestroy(this.id);
@@ -850,6 +1248,7 @@ class VmSession {
 
 export class VmSessionManager {
   private sessions = new Map<string, VmSession>();
+  private downloads = new Map<string, VmDownloadRecord>();
   private cleanupTimer: NodeJS.Timeout;
   private readonly assertPublicUrl: AssertPublicUrlFn;
 
@@ -862,8 +1261,56 @@ export class VmSessionManager {
           void session.close();
         }
       }
+      this.pruneDownloads(now);
     }, 30_000);
     this.cleanupTimer.unref?.();
+  }
+
+  private registerDownload(record: VmDownloadRecord) {
+    this.downloads.set(record.id, record);
+    this.pruneDownloads(Date.now());
+  }
+
+  private pruneDownloads(now: number) {
+    for (const [id, rec] of this.downloads.entries()) {
+      if (now - rec.createdAt > DOWNLOAD_TTL_MS || this.downloads.size > MAX_STORED_DOWNLOADS) {
+        this.downloads.delete(id);
+        try {
+          if (fs.existsSync(rec.filePath)) {
+            fs.rmSync(rec.filePath, { force: true });
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  getDownloadRecord(downloadId: string): VmDownloadRecord | null {
+    if (!isValidVmId(downloadId)) return null;
+    const rec = this.downloads.get(downloadId);
+    if (!rec) return null;
+    const resolved = path.resolve(rec.filePath);
+    if (!resolved.startsWith(VM_FILES_ROOT + path.sep) || !fs.existsSync(resolved)) {
+      this.downloads.delete(downloadId);
+      return null;
+    }
+    return rec;
+  }
+
+  async submitUploadedFiles(
+    sessionId: string,
+    chooserId: string,
+    files: Array<{ name: string; buffer: Buffer }>,
+  ): Promise<string[]> {
+    if (!isValidVmId(sessionId) || !isValidVmId(chooserId)) {
+      throw new Error('Invalid VM upload parameters.');
+    }
+    const session = this.sessions.get(sessionId);
+    if (!session) {
+      throw new Error('VM session is no longer active.');
+    }
+    return session.submitUploadedFiles(chooserId, files);
   }
 
   getStatus() {
@@ -889,9 +1336,14 @@ export class VmSessionManager {
           await this.sessions.get(oldestKey)?.close();
         }
       }
-      session = new VmSession(sessionId, this.assertPublicUrl, (id) => {
-        this.sessions.delete(id);
-      });
+      session = new VmSession(
+        sessionId,
+        this.assertPublicUrl,
+        (rec) => this.registerDownload(rec),
+        (id) => {
+          this.sessions.delete(id);
+        },
+      );
       this.sessions.set(sessionId, session);
       isNew = true;
     }
@@ -935,11 +1387,21 @@ export class VmSessionManager {
       } catch {
         await session.close();
       }
+    } else {
+      void session.emitSnapshotTo(ws);
     }
   }
 
   async closeAll() {
     clearInterval(this.cleanupTimer);
     await Promise.all(Array.from(this.sessions.values()).map((s) => s.close()));
+    this.downloads.clear();
+    try {
+      if (fs.existsSync(VM_FILES_ROOT)) {
+        fs.rmSync(VM_FILES_ROOT, { recursive: true, force: true });
+      }
+    } catch {
+      // ignore cleanup error
+    }
   }
 }

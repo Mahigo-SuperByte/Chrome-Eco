@@ -69,19 +69,22 @@ export function estimateTabCarbonPerMin(url: string, adBlockerEnabled: boolean):
   const normalized = url.toLowerCase();
   let baseRate = 0.24;
 
-  if (normalized.startsWith('chrome://newtab')) {
+  if (normalized.startsWith('eco://newtab') || normalized.startsWith('chrome://newtab')) {
     baseRate = 0.04;
   } else if (
+    normalized.startsWith('eco://settings') ||
+    normalized.startsWith('eco://carbon') ||
+    normalized.startsWith('eco://mirrors') ||
     normalized.startsWith('chrome://settings') ||
     normalized.startsWith('chrome://carbon') ||
     normalized.startsWith('chrome://mirrors')
   ) {
     baseRate = 0.06;
-  } else if (normalized.startsWith('chrome://receipts')) {
+  } else if (normalized.startsWith('eco://receipts') || normalized.startsWith('chrome://receipts')) {
     baseRate = 0.08;
-  } else if (normalized.startsWith('chrome://search')) {
+  } else if (normalized.startsWith('eco://search') || normalized.startsWith('chrome://search')) {
     baseRate = 0.14;
-  } else if (normalized.startsWith('chrome://ecoshop')) {
+  } else if (normalized.startsWith('eco://ecoshop') || normalized.startsWith('chrome://ecoshop')) {
     baseRate = 0.18;
   } else if (normalized.includes('weather')) {
     baseRate = 0.29;
@@ -210,33 +213,34 @@ export interface ParsedNavigation {
  */
 export function parseOmniboxInput(rawInput: string): ParsedNavigation {
   const trimmed = rawInput.trim();
-  if (!trimmed || trimmed.toLowerCase() === 'chrome://newtab') {
-    return { kind: 'newtab', url: 'chrome://newtab', title: 'New Tab' };
+  const normalizedAlias = trimmed.replace(/^chrome:\/\//i, 'eco://');
+  if (!normalizedAlias || normalizedAlias.toLowerCase() === 'eco://newtab') {
+    return { kind: 'newtab', url: 'eco://newtab', title: 'New Tab' };
   }
 
-  const lower = trimmed.toLowerCase();
+  const lower = normalizedAlias.toLowerCase();
 
-  if (lower === 'chrome://receipts' || lower === 'receipts') {
-    return { kind: 'receipts', url: 'chrome://receipts', title: 'Financial Receipts' };
+  if (lower === 'eco://receipts' || lower === 'receipts') {
+    return { kind: 'receipts', url: 'eco://receipts', title: 'Financial Receipts' };
   }
-  if (lower === 'chrome://ecoshop' || lower === 'ecoshop') {
-    return { kind: 'ecoshop', url: 'chrome://ecoshop', title: 'EcoShop' };
+  if (lower === 'eco://ecoshop' || lower === 'ecoshop') {
+    return { kind: 'ecoshop', url: 'eco://ecoshop', title: 'EcoShop' };
   }
-  if (lower === 'chrome://carbon' || lower === 'carbon' || lower === 'chrome://tabs') {
-    return { kind: 'carbon', url: 'chrome://carbon', title: 'Tab Carbon & Hibernation' };
+  if (lower === 'eco://carbon' || lower === 'carbon' || lower === 'eco://tabs') {
+    return { kind: 'carbon', url: 'eco://carbon', title: 'Tab Carbon & Hibernation' };
   }
-  if (lower === 'chrome://mirrors' || lower === 'mirrors') {
-    return { kind: 'mirrors', url: 'chrome://mirrors', title: 'Website Mirrors' };
+  if (lower === 'eco://mirrors' || lower === 'mirrors') {
+    return { kind: 'mirrors', url: 'eco://mirrors', title: 'Website Mirrors' };
   }
-  if (lower === 'chrome://settings' || lower === 'settings') {
-    return { kind: 'settings', url: 'chrome://settings', title: 'Settings' };
+  if (lower === 'eco://settings' || lower === 'settings') {
+    return { kind: 'settings', url: 'eco://settings', title: 'Settings' };
   }
-  if (lower.startsWith('chrome://search')) {
-    const qIndex = trimmed.indexOf('?q=');
-    const query = qIndex >= 0 ? decodeURIComponent(trimmed.slice(qIndex + 3)) : '';
+  if (lower.startsWith('eco://search')) {
+    const qIndex = normalizedAlias.indexOf('?q=');
+    const query = qIndex >= 0 ? decodeURIComponent(normalizedAlias.slice(qIndex + 3)) : '';
     return {
       kind: 'search',
-      url: query ? `chrome://search?q=${encodeURIComponent(query)}` : 'chrome://search',
+      url: query ? `eco://search?q=${encodeURIComponent(query)}` : 'eco://search',
       title: query ? `${query} — Eco Search` : 'Eco Search',
       query,
     };
@@ -258,14 +262,16 @@ export function parseOmniboxInput(rawInput: string): ParsedNavigation {
 
   return {
     kind: 'search',
-    url: `chrome://search?q=${encodeURIComponent(trimmed)}`,
+    url: `eco://search?q=${encodeURIComponent(trimmed)}`,
     title: `${trimmed} — Eco Search`,
     query: trimmed,
   };
 }
 
 export function extractDomain(url: string): string {
-  if (url.startsWith('chrome://')) return url.replace('chrome://', '').split('?')[0];
+  if (url.startsWith('eco://') || url.startsWith('chrome://')) {
+    return url.replace(/^(?:eco|chrome):\/\//, '').split('?')[0];
+  }
   return url.replace(/^https?:\/\//i, '').split('/')[0].replace(/^www\./, '');
 }
 

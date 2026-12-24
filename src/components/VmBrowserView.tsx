@@ -3,16 +3,21 @@ import {
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
+  Download,
   ExternalLink,
+  FolderOpen,
   Loader2,
   Maximize2,
   MonitorPlay,
   RotateCw,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
+import { formatBytes } from '../utils/mirrorUtils';
 import {
   computePcm16Rms,
+  makeStableVmSessionId,
   mapCanvasPointToVm,
   parseVmBinaryFrame,
 } from '../utils/vmUtils';
@@ -46,6 +51,55 @@ interface VmMetaMsg {
   loading: boolean;
 }
 
+interface VmDownloadMsg {
+  type: 'vm:download';
+  downloadId: string;
+  filename: string;
+  bytes: number;
+  url: string;
+}
+
+interface VmFileChooserMsg {
+  type: 'vm:file-chooser';
+  chooserId: string;
+  multiple: boolean;
+  accept: string;
+}
+
+interface VmFileUploadedMsg {
+  type: 'vm:file-uploaded';
+  chooserId: string;
+  filenames: string[];
+}
+
+interface DownloadItem {
+  downloadId: string;
+  filename: string;
+  bytes: number;
+  downloadUrl: string;
+}
+
+function arrayBufferToBase64(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  const chunkSize = 0x4000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode.apply(null, Array.from(bytes.subarray(i, i + chunkSize)));
+  }
+  return btoa(binary);
+}
+
+function triggerSystemDownload(url: string, filename: string) {
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  link.rel = 'noopener';
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  window.setTimeout(() => link.remove(), 1500);
+}
+
 function getModifiersBitmask(e: React.KeyboardEvent): number {
   let mask = 0;
   if (e.altKey) mask |= 1;
@@ -67,13 +121,14 @@ export function VmBrowserView({
   fallbackReason,
   onExitToProxy,
   onUpdateTabMeta,
+  onNotify,
 }: VmBrowserViewProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const wsRef = useRef<WebSocket | null>(null);
-  const sessionIdRef = useRef<string>(
-    `vm-${tabId.replace(/[^a-z0-9]/gi, '').toLowerCase()}-${Math.random().toString(36).slice(2, 8)}`.slice(0, 48),
-  );
+  const sessionIdRef = useRef<string>(makeStableVmSessionId(tabId));
+  sessionIdRef.current = makeStableVmSessionId(tabId);
 
   // Audio playback graph refs (Web Audio API PCM jitter buffer)
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -81,6 +136,9 @@ export function VmBrowserView({
   const nextAudioTimeRef = useRef<number>(0);
   const lastMoveSentRef = useRef<number>(0);
   const latestUrlRef = useRef<string>(initialUrl);
+  const pendingNavigateRef = useRef<string | null>(null);
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
   const lastClickRef = useRef<{ time: number; x: number; y: number; count: number }>({
     time: 0,
     x: 0,
@@ -100,6 +158,10 @@ export function VmBrowserView({
   const [audioLevel, setAudioLevel] = useState(0);
   const [reconnectTick, setReconnectTick] = useState(0);
   const [isCanvasFocused, setIsCanvasFocused] = useState(false);
+  const [pendingChooser, setPendingChooser] = useState<VmFileChooserMsg | null>(null);
+  const [isUploadingFile, setIsUploadingFile] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [recentDownload, setRecentDownload] = useState<DownloadItem | null>(null);
   const audioDecayTimerRef = useRef<number | null>(null);
   const audioEnabledRef = useRef(audioEnabled);
   const volumeRef = useRef(volume);
@@ -125,7 +187,11 @@ export function VmBrowserView({
     if (ctx.state === 'suspended') {
       ctx
         .resume()
-        .then(() => setAudioUnlocked(true))
+        .then(() => {
+          if (ctx.state === 'running') {
+            setAudioUnlocked(true);
+          }
+        })
         .catch(() => {});
     } else if (ctx.state === 'running') {
       setAudioUnlocked(true);
@@ -135,6 +201,21 @@ export function VmBrowserView({
     }
     return ctx;
   }, []);
+
+  // Automatically unlock audio playback on the user's first pointer or key interaction anywhere in the browser
+  useEffect(() => {
+    if (!audioEnabled || audioUnlocked) return;
+    const unlock = () => {
+      ensureAudioContext();
+    };
+    ensureAudioContext();
+    window.addEventListener('pointerdown', unlock, { passive: true });
+    window.addEventListener('keydown', unlock, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('keydown', unlock);
+    };
+  }, [audioEnabled, audioUnlocked, ensureAudioContext]);
 
   const playPcmChunk = useCallback(
     (payload: Uint8Array, sampleRate: number) => {
@@ -149,7 +230,7 @@ export function VmBrowserView({
       if (audioDecayTimerRef.current) {
         window.clearTimeout(audioDecayTimerRef.current);
       }
-      audioDecayTimerRef.current = window.setTimeout(() => setAudioLevel(0), 220);
+      audioDecayTimerRef.current = window.setTimeout(() => setAudioLevel(0), 260);
 
       const ctx = audioCtxRef.current;
       const gain = gainNodeRef.current;
@@ -168,8 +249,8 @@ export function VmBrowserView({
       source.connect(gain);
 
       const now = ctx.currentTime;
-      if (nextAudioTimeRef.current < now || nextAudioTimeRef.current - now > 0.6) {
-        nextAudioTimeRef.current = now + 0.04;
+      if (nextAudioTimeRef.current < now || nextAudioTimeRef.current - now > 0.35) {
+        nextAudioTimeRef.current = now + 0.035;
       }
       source.start(nextAudioTimeRef.current);
       nextAudioTimeRef.current += audioBuffer.duration;
@@ -186,13 +267,27 @@ export function VmBrowserView({
 
   // Connect WebSocket to Puppeteer Live VM server
   useEffect(() => {
-    const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
-    const wsUrl = `${proto}://${window.location.host}/api/vm/ws?sessionId=${encodeURIComponent(
-      sessionIdRef.current,
-    )}&url=${encodeURIComponent(latestUrlRef.current)}`;
+    const sid = makeStableVmSessionId(tabId);
+    sessionIdRef.current = sid;
+    const targetUrl = initialUrl;
+    latestUrlRef.current = targetUrl;
+    pendingNavigateRef.current = null;
 
+    setHasFrame(false);
+    setCurrentUrl(targetUrl);
     setVmState('connecting');
     setStatusMessage('Booting Puppeteer Live VM with audio stream…');
+
+    const canvas = canvasRef.current;
+    if (canvas) {
+      const ctx = canvas.getContext('2d');
+      ctx?.clearRect(0, 0, VM_WIDTH, VM_HEIGHT);
+    }
+
+    const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
+    const wsUrl = `${proto}://${window.location.host}/api/vm/ws?sessionId=${encodeURIComponent(
+      sid,
+    )}&url=${encodeURIComponent(targetUrl)}`;
 
     const ws = new WebSocket(wsUrl);
     ws.binaryType = 'arraybuffer';
@@ -235,13 +330,24 @@ export function VmBrowserView({
     };
 
     ws.onopen = () => {
-      sendCommand({ type: 'vm:audio', enabled: audioEnabledRef.current, volume: volumeRef.current });
+      if (ws.readyState !== WebSocket.OPEN) return;
+      ws.send(JSON.stringify({ type: 'vm:audio', enabled: audioEnabledRef.current, volume: volumeRef.current }));
+      const queuedUrl = pendingNavigateRef.current;
+      pendingNavigateRef.current = null;
+      if (queuedUrl && queuedUrl !== targetUrl) {
+        ws.send(JSON.stringify({ type: 'vm:navigate', url: queuedUrl }));
+      }
     };
 
     ws.onmessage = (event) => {
       if (typeof event.data === 'string') {
         try {
-          const msg = JSON.parse(event.data) as VmStatusMsg | VmMetaMsg;
+          const msg = JSON.parse(event.data) as
+            | VmStatusMsg
+            | VmMetaMsg
+            | VmDownloadMsg
+            | VmFileChooserMsg
+            | VmFileUploadedMsg;
           if (msg.type === 'vm:status') {
             if (msg.state === 'closed') {
               setVmState('error');
@@ -256,6 +362,31 @@ export function VmBrowserView({
             setCanGoBack(msg.canGoBack);
             setCanGoForward(msg.canGoForward);
             onUpdateTabMeta(tabId, msg.title || msg.url, msg.url);
+          } else if (msg.type === 'vm:download') {
+            const downloadUrl = `/api/vm/downloads/${encodeURIComponent(msg.downloadId)}`;
+            setRecentDownload({
+              downloadId: msg.downloadId,
+              filename: msg.filename,
+              bytes: msg.bytes,
+              downloadUrl,
+            });
+            triggerSystemDownload(downloadUrl, msg.filename);
+            onNotifyRef.current?.(`Downloading ${msg.filename} (${formatBytes(msg.bytes)})…`);
+          } else if (msg.type === 'vm:file-chooser') {
+            setUploadError(null);
+            setPendingChooser(msg);
+            // Attempt to open system file manager picker immediately after VM button click
+            window.setTimeout(() => {
+              if (fileInputRef.current) {
+                fileInputRef.current.value = '';
+                fileInputRef.current.click();
+              }
+            }, 30);
+          } else if (msg.type === 'vm:file-uploaded') {
+            setPendingChooser(null);
+            setIsUploadingFile(false);
+            setUploadError(null);
+            onNotifyRef.current?.(`Imported ${msg.filenames.join(', ')} into Puppeteer VM`);
           }
         } catch {
           // ignore malformed JSON
@@ -312,7 +443,13 @@ export function VmBrowserView({
     if (initialUrl && initialUrl !== latestUrlRef.current) {
       latestUrlRef.current = initialUrl;
       setCurrentUrl(initialUrl);
-      sendCommand({ type: 'vm:navigate', url: initialUrl });
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        pendingNavigateRef.current = null;
+        sendCommand({ type: 'vm:navigate', url: initialUrl });
+      } else {
+        pendingNavigateRef.current = initialUrl;
+      }
     }
   }, [initialUrl, sendCommand]);
 
@@ -454,14 +591,67 @@ export function VmBrowserView({
     containerRef.current?.requestFullscreen?.().catch(() => {});
   };
 
+  const handleSystemFilePicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const fileList = e.target.files;
+    const chooser = pendingChooser;
+    if (!chooser || !fileList || fileList.length === 0) return;
+
+    const selected = Array.from(fileList).slice(0, chooser.multiple ? 10 : 1);
+    const totalBytes = selected.reduce((acc, f) => acc + f.size, 0);
+    if (totalBytes > 20 * 1024 * 1024) {
+      setUploadError('Total selected file size must be 20 MB or less.');
+      return;
+    }
+
+    setIsUploadingFile(true);
+    setUploadError(null);
+    try {
+      const encodedFiles = await Promise.all(
+        selected.map(async (file) => ({
+          name: file.name,
+          base64: arrayBufferToBase64(await file.arrayBuffer()),
+        })),
+      );
+      const res = await fetch('/api/vm/upload', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: sessionIdRef.current,
+          chooserId: chooser.chooserId,
+          files: encodedFiles,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string; filenames?: string[] };
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to import file into VM.');
+      }
+      setPendingChooser(null);
+      onNotifyRef.current?.(`Imported ${(data.filenames ?? selected.map((f) => f.name)).join(', ')} into VM`);
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : 'Unable to import selected file.');
+    } finally {
+      setIsUploadingFile(false);
+    }
+  };
+
+  const handleCancelFileChooser = () => {
+    if (pendingChooser) {
+      sendCommand({ type: 'vm:file-chooser-cancel', chooserId: pendingChooser.chooserId });
+    }
+    setPendingChooser(null);
+    setUploadError(null);
+  };
+
   const reasonLabel =
     fallbackReason === 'spa'
       ? 'Auto-emulated (interactive web app)'
-      : fallbackReason === 'firewall' || fallbackReason === 'ratelimit'
-        ? 'Auto-emulated (site blocked proxy)'
-        : fallbackReason === 'youtube'
-          ? 'Live VM with Sound'
-          : 'Live VM Emulation';
+      : fallbackReason === 'firewall' || fallbackReason === 'ratelimit' || fallbackReason === 'http-error'
+        ? 'Auto-emulated (proxy fallback)'
+        : fallbackReason === 'runtime' || fallbackReason === 'proxy-error'
+          ? 'Auto-emulated (recovered broken page)'
+          : fallbackReason === 'youtube'
+            ? 'Live VM with Sound'
+            : 'Live VM Emulation';
 
   return (
     <div ref={containerRef} className="h-full flex flex-col min-h-0 bg-[#101411] text-white">
@@ -574,6 +764,17 @@ export function VmBrowserView({
 
       {/* Live VM Canvas Viewport */}
       <div className="relative flex-1 min-h-0 flex items-center justify-center bg-[#0b0f0c] overflow-hidden select-none">
+        {/* Hidden native system file input triggered when Puppeteer VM intercepts a page's Import / Choose File button */}
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple={Boolean(pendingChooser?.multiple)}
+          accept={pendingChooser?.accept || undefined}
+          onChange={handleSystemFilePicked}
+          aria-label="Import file into Puppeteer Live VM"
+          className="hidden"
+        />
+
         <canvas
           ref={canvasRef}
           width={VM_WIDTH}
@@ -594,6 +795,103 @@ export function VmBrowserView({
             isCanvasFocused ? 'ring-1 ring-[#52c469]/60' : ''
           }`}
         />
+
+        {/* Audio Unlock Prompt when live audio is streaming before first user gesture */}
+        {hasFrame && vmState !== 'error' && audioEnabled && !audioUnlocked && audioLevel > 0.004 && (
+          <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20">
+            <button
+              type="button"
+              onClick={() => ensureAudioContext()}
+              className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-[#2d8a42] hover:bg-[#359d4c] text-white text-xs font-semibold shadow-lg border border-white/15 transition-colors"
+            >
+              <Volume2 className="w-3.5 h-3.5" aria-hidden="true" />
+              Live VM Sound Active — Click to Enable Audio
+            </button>
+          </div>
+        )}
+
+        {/* System File Manager Picker Prompt when VM requests file import */}
+        {pendingChooser && (
+          <div
+            role="dialog"
+            aria-label="System file import for Puppeteer Live VM"
+            className="absolute top-3 right-3 z-20 max-w-sm rounded-xl bg-[#161d17]/95 backdrop-blur border border-[#52c469]/40 p-3.5 shadow-2xl text-white"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2 text-xs font-semibold text-[#7ee08f]">
+                <FolderOpen className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span>Import {pendingChooser.multiple ? 'Files' : 'File'} from System</span>
+              </div>
+              <button
+                type="button"
+                onClick={handleCancelFileChooser}
+                aria-label="Dismiss file import dialog"
+                className="p-0.5 rounded hover:bg-white/10 text-white/60 hover:text-white"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <p className="mt-1.5 text-[11.5px] text-white/75 leading-relaxed">
+              The website opened a file picker. Choose a file from your computer to send it directly into the VM.
+            </p>
+            {uploadError && (
+              <p className="mt-1.5 text-[11px] text-red-300">{uploadError}</p>
+            )}
+            <div className="mt-2.5 flex items-center gap-2">
+              <button
+                type="button"
+                disabled={isUploadingFile}
+                onClick={() => {
+                  if (fileInputRef.current) {
+                    fileInputRef.current.value = '';
+                    fileInputRef.current.click();
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#2d8a42] hover:bg-[#359d4c] disabled:opacity-60 text-xs font-semibold text-white"
+              >
+                {isUploadingFile ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <FolderOpen className="w-3.5 h-3.5" aria-hidden="true" />
+                )}
+                {isUploadingFile ? 'Importing…' : 'Open File Picker'}
+              </button>
+              <button
+                type="button"
+                onClick={handleCancelFileChooser}
+                className="px-2.5 py-1.5 rounded-lg border border-white/15 text-xs font-medium text-white/80 hover:bg-white/10"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* System Download Completed Tray */}
+        {recentDownload && (
+          <div className="absolute bottom-3 right-3 z-20 flex items-center gap-2.5 rounded-xl bg-[#161d17]/95 backdrop-blur border border-white/15 px-3.5 py-2.5 shadow-2xl text-white">
+            <Download className="w-4 h-4 shrink-0 text-[#52c469]" aria-hidden="true" />
+            <div className="min-w-0 max-w-[220px]">
+              <div className="text-xs font-semibold truncate">{recentDownload.filename}</div>
+              <div className="text-[11px] text-white/60">{formatBytes(recentDownload.bytes)} · Saved via system</div>
+            </div>
+            <a
+              href={recentDownload.downloadUrl}
+              download={recentDownload.filename}
+              className="px-2.5 py-1 rounded-md bg-white/10 hover:bg-white/20 text-[11px] font-semibold text-[#7ee08f] whitespace-nowrap"
+            >
+              Save Again
+            </a>
+            <button
+              type="button"
+              onClick={() => setRecentDownload(null)}
+              aria-label="Close download notification"
+              className="p-0.5 rounded hover:bg-white/10 text-white/60 hover:text-white"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
 
         {/* Startup / Connecting overlay */}
         {!hasFrame && vmState !== 'error' && (

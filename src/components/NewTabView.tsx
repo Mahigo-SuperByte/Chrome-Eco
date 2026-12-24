@@ -354,7 +354,7 @@ export function NewTabView({
           </div>
           <button
             type="button"
-            onClick={() => onNavigate('chrome://ecoshop')}
+            onClick={() => onNavigate('eco://ecoshop')}
             className="text-[13px] font-medium hover:underline whitespace-nowrap shrink-0"
             style={{ color: 'var(--accent-ink)' }}
           >

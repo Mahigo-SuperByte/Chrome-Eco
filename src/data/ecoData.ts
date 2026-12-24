@@ -113,8 +113,8 @@ export const NEW_TAB_SHORTCUTS: ShortcutItem[] = [
   { id: 'sc-ecosia', label: 'Ecosia', url: 'https://www.ecosia.org', iconKey: 'ecosia' },
   { id: 'sc-weather', label: 'Weather', url: 'https://weather.earth/forecast', iconKey: 'weather' },
   { id: 'sc-trees', label: 'Trees Org', url: 'https://trees.org', iconKey: 'trees' },
-  { id: 'sc-shop', label: 'EcoShop', url: 'chrome://ecoshop', iconKey: 'ecoshop' },
-  { id: 'sc-settings', label: 'Settings', url: 'chrome://settings', iconKey: 'settings' },
+  { id: 'sc-shop', label: 'EcoShop', url: 'eco://ecoshop', iconKey: 'ecoshop' },
+  { id: 'sc-settings', label: 'Settings', url: 'eco://settings', iconKey: 'settings' },
 ];
 
 export const REFORESTATION_PROJECTS: ReforestationProject[] = [
@@ -582,7 +582,7 @@ export const SPOTLIGHT_STORIES: SpotlightStory[] = [
     body: [
       'When shoppers visit partner stores through Chrome Eco, affiliate commissions that normally go to coupon extensions are routed straight into verified reforestation and coastal plastic recovery programs.',
       'In December alone, sustainable apparel, modular tech, and plastic-free home refills funded 4,120 kilograms of plastic interception at zero additional checkout cost.',
-      'Shoppers can inspect every store’s commission rate and independent eco certification directly inside chrome://ecoshop before opening a tab.',
+      'Shoppers can inspect every store’s commission rate and independent eco certification directly inside eco://ecoshop before opening a tab.',
     ],
   },
 ];

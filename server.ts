@@ -43,7 +43,7 @@ import {
   isValidMirrorId,
   type MirrorSnapshotMeta,
 } from './src/utils/mirrorUtils.ts';
-import { isSpaShellHtml } from './src/utils/vmUtils.ts';
+import { isSpaShellHtml, isValidVmId, sanitizeVmFilename } from './src/utils/vmUtils.ts';
 import { VmSessionManager } from './server/vmManager.ts';
 
 const execFileAsync = promisify(execFile);
@@ -319,17 +319,20 @@ async function handleProxyRequest(req: Request, res: Response) {
       }
 
       const isSpaShell = isSpaShellHtml(rawHtml);
+      const isErrorPage = result.status >= 400;
+      const shouldSuggestVm = isSpaShell || isErrorPage;
       const rewritten = rewriteHtmlForProxy(rawHtml, result.finalUrl, '/api/proxy');
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.setHeader('X-Eco-Ads-Blocked', String(rewritten.adsBlocked));
-      if (isSpaShell) {
+      if (shouldSuggestVm) {
         res.setHeader('X-Eco-Suggest-Vm', '1');
       }
-      const finalHtml = isSpaShell
-        ? rewritten.html.replace(
-            /<head\b[^>]*>/i,
-            (m) => `${m}\n<script>try{window.parent.postMessage({type:'eco-vm-fallback',reason:'spa',url:${JSON.stringify(result.finalUrl).replace(/<\/script/gi, '<\\/script')}},'*');}catch(e){}</script>`,
-          )
+      const fallbackReason = isErrorPage ? 'http-error' : 'spa';
+      const fallbackScript = `<script>try{window.parent.postMessage({type:'eco-vm-fallback',reason:${JSON.stringify(fallbackReason)},url:${JSON.stringify(result.finalUrl).replace(/<\/script/gi, '<\\/script')}},'*');}catch(e){}</script>`;
+      const finalHtml = shouldSuggestVm
+        ? /<head\b[^>]*>/i.test(rewritten.html)
+          ? rewritten.html.replace(/<head\b[^>]*>/i, (m) => `${m}\n${fallbackScript}`)
+          : `${fallbackScript}\n${rewritten.html}`
         : rewritten.html;
       res.status(result.status >= 400 ? result.status : 200).send(finalHtml);
       return;
@@ -355,17 +358,20 @@ async function handleProxyRequest(req: Request, res: Response) {
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Unable to load external website.';
     const safeMsg = message.replace(/[<>&"']/g, '');
-    const safeTarget = (sanitizeExternalUrl(rawUrl) ?? '').replace(/[<>&"']/g, '');
+    const cleanTargetUrl = sanitizeExternalUrl(rawUrl) ?? '';
+    const safeTarget = cleanTargetUrl.replace(/[<>&"']/g, '');
     const accept = String(req.headers.accept ?? '');
 
     if (accept.includes('text/html')) {
       res
         .status(502)
         .setHeader('Content-Type', 'text/html; charset=utf-8')
+        .setHeader('X-Eco-Suggest-Vm', '1')
         .send(`<!doctype html>
 <html>
   <head>
     <meta charset="utf-8" />
+    <script>try{window.parent.postMessage({type:'eco-vm-fallback',reason:'proxy-error',url:${JSON.stringify(cleanTargetUrl).replace(/<\/script/gi, '<\\/script')}},'*');}catch(e){}</script>
     <style>
       body { font-family: system-ui, -apple-system, sans-serif; background: #f5f8f2; color: #1a2d1c; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 24px; box-sizing: border-box; }
       .card { max-width: 480px; background: #fff; border: 1px solid #d5e0d0; border-radius: 16px; padding: 28px; box-shadow: 0 2px 12px rgba(26,45,28,0.05); }
@@ -1172,6 +1178,63 @@ async function startServer() {
   app.delete('/api/mirrors/:id', handleDeleteMirror);
   app.get('/api/vm/status', (_req, res) => {
     res.json(vmManager.getStatus());
+  });
+
+  app.get('/api/vm/downloads/:downloadId', (req, res) => {
+    const downloadId = typeof req.params.downloadId === 'string' ? req.params.downloadId.trim() : '';
+    const record = vmManager.getDownloadRecord(downloadId);
+    if (!record) {
+      res.status(404).send('Download not found or expired.');
+      return;
+    }
+    const safeFilename = sanitizeVmFilename(record.filename, 'download.bin').replace(/"/g, '');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store');
+    res.sendFile(record.filePath);
+  });
+
+  app.post('/api/vm/upload', express.json({ limit: '28mb' }), async (req, res) => {
+    try {
+      const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId.trim() : '';
+      const chooserId = typeof req.body?.chooserId === 'string' ? req.body.chooserId.trim() : '';
+      const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
+
+      if (!isValidVmId(sessionId) || !isValidVmId(chooserId)) {
+        res.status(400).json({ error: 'Invalid session or file chooser identifier.' });
+        return;
+      }
+      if (rawFiles.length === 0 || rawFiles.length > 10) {
+        res.status(400).json({ error: 'Choose between 1 and 10 files to import.' });
+        return;
+      }
+
+      const decodedFiles: Array<{ name: string; buffer: Buffer }> = [];
+      let totalBytes = 0;
+      for (const item of rawFiles) {
+        if (!item || typeof item !== 'object') continue;
+        const name = typeof (item as { name?: unknown }).name === 'string'
+          ? (item as { name: string }).name
+          : 'upload.bin';
+        const base64 = typeof (item as { base64?: unknown }).base64 === 'string'
+          ? (item as { base64: string }).base64
+          : '';
+        const buf = Buffer.from(base64, 'base64');
+        totalBytes += buf.byteLength;
+        if (totalBytes > 20 * 1024 * 1024) {
+          res.status(413).json({ error: 'Total uploaded file size exceeds 20 MB.' });
+          return;
+        }
+        decodedFiles.push({ name, buffer: buf });
+      }
+
+      const filenames = await vmManager.submitUploadedFiles(sessionId, chooserId, decodedFiles);
+      res.json({ ok: true, filenames });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to import files into VM.';
+      res.status(400).json({ error: message });
+    }
   });
   app.options('/api/proxy', (_req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');

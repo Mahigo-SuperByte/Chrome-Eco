@@ -410,7 +410,21 @@ export function rewriteHtmlForProxy(
     } else {
       sendMeta();
     }
-    window.addEventListener('load', sendMeta);
+    window.addEventListener('load', function() {
+      sendMeta();
+      setTimeout(function() {
+        try {
+          var bodyText = (document.body && document.body.innerText ? document.body.innerText : '').replace(/\s+/g, ' ').trim();
+          var hasVisualMedia = Boolean(document.querySelector('img[src], canvas, video, svg, iframe'));
+          if (
+            (bodyText.length < 25 && !hasVisualMedia) ||
+            (bodyText.length < 260 && /enable javascript|turn javascript on|browser is not supported|please verify you are a human|access denied/i.test(bodyText))
+          ) {
+            window.parent.postMessage({ type: 'eco-vm-fallback', reason: 'runtime', url: PAGE_URL }, '*');
+          }
+        } catch (_chk) {}
+      }, 1400);
+    });
     document.addEventListener('click', function(e) {
       var el = e.target;
       while (el && el.tagName !== 'A') el = el.parentElement;

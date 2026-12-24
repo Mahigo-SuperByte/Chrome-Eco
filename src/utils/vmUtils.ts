@@ -8,6 +8,9 @@ export const VM_AUTO_FALLBACK_DOMAINS = [
   'google.com',
   'accounts.google.com',
   'maps.google.com',
+  'youtube.com',
+  'youtu.be',
+  'music.youtube.com',
   'reddit.com',
   'old.reddit.com',
   'x.com',
@@ -30,7 +33,7 @@ export const VM_AUTO_FALLBACK_DOMAINS = [
 ];
 
 /**
- * Returns true when a URL belongs to an interactive SPA, bot-protected, or complex web app
+ * Returns true when a URL belongs to an interactive SPA, bot-protected, media, or complex web app
  * that breaks inside an opaque-origin proxy iframe and should emulate in the Puppeteer Live VM.
  */
 export function shouldAutoFallbackToVm(rawUrl: string): boolean {
@@ -48,8 +51,7 @@ export function shouldAutoFallbackToVm(rawUrl: string): boolean {
 }
 
 /**
- * Detects client-side SPA shells (Vite/React/Next/Vue/Angular) that depend on native
- * window.location.pathname / History API and typically break inside a proxy iframe.
+ * Detects client-side SPA shells or JS-blocked challenge pages that fail inside a proxy iframe.
  */
 export function isSpaShellHtml(rawHtml: string): boolean {
   if (!rawHtml) return false;
@@ -66,7 +68,40 @@ export function isSpaShellHtml(rawHtml: string): boolean {
   if (hasEmptyRoot && (hasModuleEntry || strippedText.length < 220)) {
     return true;
   }
+
+  if (
+    strippedText.length < 400 &&
+    /enable javascript|turn javascript on|javascript is required|checking if the site connection is secure|just a moment\.\.\./i.test(
+      strippedText,
+    )
+  ) {
+    return true;
+  }
+
   return false;
+}
+
+export function isValidVmId(id: string): boolean {
+  return /^[a-z0-9-]{6,64}$/i.test(id.trim());
+}
+
+export function makeStableVmSessionId(tabId: string): string {
+  const cleaned = tabId.replace(/[^a-z0-9-]/gi, '').toLowerCase() || 'default';
+  const base = cleaned.startsWith('vm-') ? cleaned : `vm-${cleaned}`;
+  return base.slice(0, 64).padEnd(8, '0');
+}
+
+export function sanitizeVmFilename(rawName: string, fallback: string = 'download.bin'): string {
+  const base = rawName.split(/[\\/]/).pop()?.trim() ?? '';
+  const cleaned = base
+    .replace(/[^a-zA-Z0-9._ -]+/g, '_')
+    .replace(/^\.+/, '')
+    .replace(/\s+/g, '_')
+    .slice(0, 120);
+  if (!cleaned || cleaned === '.' || cleaned === '..') {
+    return fallback;
+  }
+  return cleaned;
 }
 
 /**
@@ -167,6 +202,7 @@ export type VmClientCommand =
   | { type: 'vm:key'; action: 'down' | 'up'; key: string; code?: string; text?: string; modifiers?: number }
   | { type: 'vm:paste'; text: string }
   | { type: 'vm:audio'; enabled: boolean; volume?: number }
+  | { type: 'vm:file-chooser-cancel'; chooserId: string }
   | { type: 'vm:ping' };
 
 export function sanitizeVmCommand(raw: unknown): VmClientCommand | null {
@@ -178,6 +214,10 @@ export function sanitizeVmCommand(raw: unknown): VmClientCommand | null {
   if (type === 'vm:back') return { type: 'vm:back' };
   if (type === 'vm:forward') return { type: 'vm:forward' };
   if (type === 'vm:reload') return { type: 'vm:reload' };
+
+  if (type === 'vm:file-chooser-cancel' && typeof obj.chooserId === 'string' && isValidVmId(obj.chooserId)) {
+    return { type: 'vm:file-chooser-cancel', chooserId: obj.chooserId.trim() };
+  }
 
   if (type === 'vm:navigate' && typeof obj.url === 'string' && obj.url.trim().length <= 2048) {
     return { type: 'vm:navigate', url: obj.url.trim() };
