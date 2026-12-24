@@ -1,3 +1,5 @@
+<img width="190" height="190" alt="Google_Chrome_icon_(February_2022) (1)" src="https://github.com/user-attachments/assets/689efa51-9633-444f-b04f-0ade2958f985" />
+
 # Chrome Eco
 
 A sustainable web browser experience built with React, TypeScript, Vite, Tailwind CSS, Express, WebSockets, and Puppeteer Core. Chrome Eco combines live web browsing, ad/tracker reduction, tab carbon tracking with automatic hibernation, real web & image search, offline website mirroring, and an interactive Puppeteer Live VM with audio streaming, system downloads, and native file imports.
