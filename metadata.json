@@ -1,0 +1,6 @@
+{
+  "name": "Chrome Eco",
+  "description": "A Chromium-inspired sustainable browser that funds verified reforestation, tracks tab carbon footprints, hibernates background tabs after 30 seconds, and plants trees from searches and blocked ads.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
