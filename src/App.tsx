@@ -2,12 +2,14 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { BrowserChrome } from './components/BrowserChrome';
 import { CarbonMonitorView } from './components/CarbonMonitorView';
 import { EcoShopView } from './components/EcoShopView';
+import { MirrorsView } from './components/MirrorsView';
 import { NewTabView } from './components/NewTabView';
 import { ReceiptsView } from './components/ReceiptsView';
 import { SearchView } from './components/SearchView';
 import { SettingsView } from './components/SettingsView';
 import { WebPageView } from './components/WebPageView';
 import { INITIAL_IMPACT, RELEASE_CHANNELS, SEARCH_CORPUS } from './data/ecoData';
+import type { MirrorSnapshotMeta } from './utils/mirrorUtils';
 import type {
   BrowserSettings,
   BrowserTab,
@@ -143,6 +145,20 @@ export default function App() {
 
   const omniboxInputRef = useRef<HTMLInputElement>(null);
   const toastTimerRef = useRef<number | null>(null);
+
+  const [activeMirrorsByTab, setActiveMirrorsByTab] = useState<Record<string, MirrorSnapshotMeta>>({});
+
+  const setActiveMirrorForTab = useCallback((tabId: string, mirror: MirrorSnapshotMeta | null) => {
+    setActiveMirrorsByTab((prev) => {
+      if (!mirror) {
+        if (!(tabId in prev)) return prev;
+        const next = { ...prev };
+        delete next[tabId];
+        return next;
+      }
+      return { ...prev, [tabId]: mirror };
+    });
+  }, []);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -354,6 +370,31 @@ export default function App() {
       }
     },
     [settings.adBlockerEnabled, creditAdBlocks],
+  );
+
+  const openMirrorInNewTab = useCallback(
+    (mirror: MirrorSnapshotMeta) => {
+      const newId = `tab-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const newTab = createTab(
+        newId,
+        {
+          url: mirror.finalUrl,
+          title: `${mirror.title} (Mirror)`,
+          kind: 'webpage',
+        },
+        settings.adBlockerEnabled,
+        {
+          adsBlocked: 0,
+          isGreenVerified: false,
+          greenBadgeLabel: 'Eco Shield Protected',
+          domain: mirror.domain,
+        },
+      );
+      setActiveMirrorsByTab((prev) => ({ ...prev, [newId]: mirror }));
+      setTabs((prev) => [...prev, newTab]);
+      setActiveTabId(newId);
+    },
+    [settings.adBlockerEnabled],
   );
 
   const handleUpdateTabMeta = useCallback(
@@ -665,6 +706,14 @@ export default function App() {
           />
         )}
 
+        {activeTab.kind === 'mirrors' && (
+          <MirrorsView
+            onOpenMirrorInTab={openMirrorInNewTab}
+            onOpenLiveSite={(url, title) => openUrlInNewTab(url, title)}
+            onNotify={showToast}
+          />
+        )}
+
         {activeTab.kind === 'receipts' && <ReceiptsView impact={impact} />}
 
         {activeTab.kind === 'ecoshop' && (
@@ -681,12 +730,17 @@ export default function App() {
             impact={impact}
             settings={settings}
             reloadNonce={reloadNonce}
-            onNavigateInTab={(url, title) =>
+            initialMirror={activeMirrorsByTab[activeTab.id] ?? null}
+            onSetActiveMirror={setActiveMirrorForTab}
+            onOpenMirrorsLibrary={() => handleOmniboxSubmit('chrome://mirrors')}
+            onNotify={showToast}
+            onNavigateInTab={(url, title) => {
+              setActiveMirrorForTab(activeTab.id, null);
               navigateActiveTab(
                 { url, title: title || extractDomain(url), kind: 'webpage' },
                 { adsBlockedOnLoad: 0 },
-              )
-            }
+              );
+            }}
             onOpenNewTab={(url, title) => openUrlInNewTab(url, title)}
             onNewSearch={(q) => handleOmniboxSubmit(q)}
             onUpdateTabMeta={handleUpdateTabMeta}

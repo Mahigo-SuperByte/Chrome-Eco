@@ -119,6 +119,7 @@ test('parseOmniboxInput routes internal pages, URLs, and searches', () => {
   assert.equal(parseOmniboxInput('chrome://receipts').kind, 'receipts');
   assert.equal(parseOmniboxInput('chrome://ecoshop').kind, 'ecoshop');
   assert.equal(parseOmniboxInput('chrome://carbon').kind, 'carbon');
+  assert.equal(parseOmniboxInput('chrome://mirrors').kind, 'mirrors');
   assert.equal(parseOmniboxInput('chrome://settings').kind, 'settings');
 
   const urlNav = parseOmniboxInput('trees.org/projects');

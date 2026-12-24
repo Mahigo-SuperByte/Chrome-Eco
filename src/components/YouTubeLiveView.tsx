@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ExternalLink, Play, RefreshCw, Search, Youtube } from 'lucide-react';
+import { ExternalLink, MonitorPlay, Play, RefreshCw, Search, Youtube } from 'lucide-react';
 import type { YouTubeVideoItem } from '../utils/mediaUtils';
 
 const YOUTUBE_CATEGORIES = [
@@ -17,6 +17,7 @@ interface YouTubeLiveViewProps {
   videoId?: string;
   onNavigateInTab: (url: string, title?: string) => void;
   onUpdateTitle: (title: string) => void;
+  onOpenInVm?: () => void;
 }
 
 interface YouTubeApiResponse {
@@ -36,6 +37,7 @@ export function YouTubeLiveView({
   videoId = '',
   onNavigateInTab,
   onUpdateTitle,
+  onOpenInVm,
 }: YouTubeLiveViewProps) {
   const [draft, setDraft] = useState(query);
   const [videos, setVideos] = useState<YouTubeVideoItem[]>([]);
@@ -161,16 +163,28 @@ export function YouTubeLiveView({
           </button>
         </form>
 
-        <a
-          href={directUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="inline-flex items-center gap-1.5 text-xs font-medium text-white/75 hover:text-white shrink-0 whitespace-nowrap"
-        >
-          <Youtube className="w-4 h-4 text-[#ff0033]" aria-hidden="true" />
-          <span className="hidden sm:inline">Open on YouTube</span>
-          <ExternalLink className="w-3 h-3" aria-hidden="true" />
-        </a>
+        <div className="flex items-center gap-3 shrink-0">
+          {onOpenInVm && (
+            <button
+              type="button"
+              onClick={onOpenInVm}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#2d8a42] hover:bg-[#359d4c] text-xs font-semibold text-white whitespace-nowrap transition-colors"
+            >
+              <MonitorPlay className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Live VM (Sound)</span>
+            </button>
+          )}
+          <a
+            href={directUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-white/75 hover:text-white shrink-0 whitespace-nowrap"
+          >
+            <Youtube className="w-4 h-4 text-[#ff0033]" aria-hidden="true" />
+            <span className="hidden sm:inline">Open on YouTube</span>
+            <ExternalLink className="w-3 h-3" aria-hidden="true" />
+          </a>
+        </div>
       </header>
 
       <div className="max-w-[1360px] mx-auto px-4 sm:px-6 py-5">
@@ -198,15 +212,27 @@ export function YouTubeLiveView({
                   <span className="text-[14px] font-semibold text-white/85">
                     {currentVideo?.channel || 'YouTube'}
                   </span>
-                  <a
-                    href={directUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-white/10 hover:bg-white/20 text-xs font-semibold text-white transition-colors"
-                  >
-                    Watch on YouTube.com
-                    <ExternalLink className="w-3 h-3" aria-hidden="true" />
-                  </a>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {onOpenInVm && (
+                      <button
+                        type="button"
+                        onClick={onOpenInVm}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#2d8a42] hover:bg-[#359d4c] text-xs font-semibold text-white transition-colors"
+                      >
+                        <MonitorPlay className="w-3.5 h-3.5" aria-hidden="true" />
+                        Play in Live VM (Sound)
+                      </button>
+                    )}
+                    <a
+                      href={directUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-white/10 hover:bg-white/20 text-xs font-semibold text-white transition-colors"
+                    >
+                      Watch on YouTube.com
+                      <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                    </a>
+                  </div>
                 </div>
               </div>
             </div>

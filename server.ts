@@ -1,10 +1,14 @@
 import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
+import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import dns from 'node:dns/promises';
+import http from 'node:http';
+import os from 'node:os';
 import { promisify } from 'node:util';
 import path from 'path';
 import fs from 'fs';
+import { WebSocketServer } from 'ws';
 import {
   buildRelatedQueries,
   classifyGreenDomain,
@@ -31,6 +35,16 @@ import {
   isValidYouTubeVideoId,
   parseYouTubeInitialData,
 } from './src/utils/mediaUtils.ts';
+import {
+  buildMirrorFilename,
+  buildSelfContainedMirrorHtml,
+  extractCssAssetUrls,
+  extractMirrorAssetUrls,
+  isValidMirrorId,
+  type MirrorSnapshotMeta,
+} from './src/utils/mirrorUtils.ts';
+import { isSpaShellHtml } from './src/utils/vmUtils.ts';
+import { VmSessionManager } from './server/vmManager.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -278,11 +292,13 @@ async function handleProxyRequest(req: Request, res: Response) {
           .status(200)
           .setHeader('Content-Type', 'text/html; charset=utf-8')
           .setHeader('X-Eco-Ads-Blocked', '0')
+          .setHeader('X-Eco-Suggest-Vm', '1')
           .send(`<!doctype html>
 <html>
   <head>
     <meta charset="utf-8" />
     <title>${host} — Direct View Recommended</title>
+    <script>try{window.parent.postMessage({type:'eco-vm-fallback',reason:${JSON.stringify(isRateLimited ? 'ratelimit' : 'firewall')},url:${JSON.stringify(safeTarget).replace(/<\/script/gi, '<\\/script')}},'*');}catch(e){}</script>
     <style>
       body { font-family: system-ui, -apple-system, sans-serif; background: #f5f8f2; color: #1a2d1c; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 24px; box-sizing: border-box; }
       .card { max-width: 480px; background: #fff; border: 1px solid #d5e0d0; border-radius: 16px; padding: 28px; box-shadow: 0 2px 12px rgba(26,45,28,0.05); }
@@ -302,10 +318,20 @@ async function handleProxyRequest(req: Request, res: Response) {
         return;
       }
 
+      const isSpaShell = isSpaShellHtml(rawHtml);
       const rewritten = rewriteHtmlForProxy(rawHtml, result.finalUrl, '/api/proxy');
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.setHeader('X-Eco-Ads-Blocked', String(rewritten.adsBlocked));
-      res.status(result.status >= 400 ? result.status : 200).send(rewritten.html);
+      if (isSpaShell) {
+        res.setHeader('X-Eco-Suggest-Vm', '1');
+      }
+      const finalHtml = isSpaShell
+        ? rewritten.html.replace(
+            /<head\b[^>]*>/i,
+            (m) => `${m}\n<script>try{window.parent.postMessage({type:'eco-vm-fallback',reason:'spa',url:${JSON.stringify(result.finalUrl).replace(/<\/script/gi, '<\\/script')}},'*');}catch(e){}</script>`,
+          )
+        : rewritten.html;
+      res.status(result.status >= 400 ? result.status : 200).send(finalHtml);
       return;
     }
 
@@ -857,13 +883,296 @@ async function handleLiveYouTubeSearch(req: Request, res: Response) {
   }
 }
 
+const MIRROR_DIR = path.join(os.tmpdir(), 'chrome-eco-mirrors');
+const MIRROR_INDEX_PATH = path.join(MIRROR_DIR, 'index.json');
+const MAX_MIRRORS = 25;
+const MAX_MIRROR_TOTAL_BYTES = 40 * 1024 * 1024;
+const MAX_MIRROR_SNAPSHOT_ASSET_BYTES = 7 * 1024 * 1024;
+const MAX_SINGLE_ASSET_BYTES = 1.5 * 1024 * 1024;
+
+function ensureMirrorDir() {
+  if (!fs.existsSync(MIRROR_DIR)) {
+    fs.mkdirSync(MIRROR_DIR, { recursive: true });
+  }
+}
+
+function readMirrorIndex(): MirrorSnapshotMeta[] {
+  ensureMirrorDir();
+  try {
+    if (!fs.existsSync(MIRROR_INDEX_PATH)) return [];
+    const parsed = JSON.parse(fs.readFileSync(MIRROR_INDEX_PATH, 'utf8'));
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is MirrorSnapshotMeta =>
+        item &&
+        typeof item === 'object' &&
+        typeof item.id === 'string' &&
+        isValidMirrorId(item.id) &&
+        fs.existsSync(getMirrorFilePath(item.id)),
+    );
+  } catch {
+    return [];
+  }
+}
+
+function writeMirrorIndex(items: MirrorSnapshotMeta[]) {
+  ensureMirrorDir();
+  fs.writeFileSync(MIRROR_INDEX_PATH, JSON.stringify(items, null, 2), 'utf8');
+}
+
+function getMirrorFilePath(id: string): string {
+  const safeId = path.basename(id);
+  const fullPath = path.resolve(MIRROR_DIR, `${safeId}.html`);
+  if (!fullPath.startsWith(path.resolve(MIRROR_DIR) + path.sep)) {
+    throw new Error('Invalid mirror path.');
+  }
+  return fullPath;
+}
+
+function pruneMirrorStore(items: MirrorSnapshotMeta[]): MirrorSnapshotMeta[] {
+  const sorted = [...items].sort(
+    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+  );
+  const kept: MirrorSnapshotMeta[] = [];
+  let runningBytes = 0;
+
+  for (const item of sorted) {
+    if (kept.length >= MAX_MIRRORS || runningBytes + item.bytes > MAX_MIRROR_TOTAL_BYTES) {
+      try {
+        const filePath = getMirrorFilePath(item.id);
+        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      } catch {
+        // ignore cleanup error
+      }
+      continue;
+    }
+    runningBytes += item.bytes;
+    kept.push(item);
+  }
+  return kept;
+}
+
+async function runWithConcurrency<T>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<void>,
+) {
+  let cursor = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      await worker(items[idx]);
+    }
+  });
+  await Promise.all(runners);
+}
+
+async function handleCreateMirror(req: Request, res: Response) {
+  const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+  if (!rawUrl) {
+    res.status(400).json({ error: 'Please provide a website URL to mirror.' });
+    return;
+  }
+
+  try {
+    const page = await fetchExternalResource(rawUrl);
+    const lowerType = page.contentType.toLowerCase();
+    if (!lowerType.includes('text/html') && !lowerType.includes('application/xhtml+xml')) {
+      res.status(400).json({ error: 'Only HTML web pages can be mirrored as offline snapshots.' });
+      return;
+    }
+
+    const rawHtml = page.buffer.toString('utf8');
+    const isBotFirewall =
+      (page.status === 403 || page.status === 503) &&
+      page.buffer.byteLength < 60_000 &&
+      /firewall|access denied|attention required|just a moment|cf-browser-verification|captcha/i.test(rawHtml);
+    if (isBotFirewall || page.status === 429) {
+      const host = extractSafeHostname(page.finalUrl);
+      res.status(502).json({
+        error:
+          page.status === 429
+            ? `${host} temporarily rate-limited server requests (HTTP 429). Try mirroring another page or retry shortly.`
+            : `${host} blocked automated mirroring with a bot firewall.`,
+      });
+      return;
+    }
+
+    const candidates = extractMirrorAssetUrls(rawHtml, page.finalUrl, 24);
+    const stylesheets = new Map<string, string>();
+    const binaryDataUris = new Map<string, string>();
+    let assetBytesUsed = 0;
+
+    await runWithConcurrency(candidates, 6, async (candidate) => {
+      if (assetBytesUsed >= MAX_MIRROR_SNAPSHOT_ASSET_BYTES) return;
+      try {
+        const asset = await fetchExternalResource(candidate.absoluteUrl);
+        if (asset.status !== 200 || asset.buffer.byteLength === 0) return;
+        if (asset.buffer.byteLength > MAX_SINGLE_ASSET_BYTES) return;
+        if (assetBytesUsed + asset.buffer.byteLength > MAX_MIRROR_SNAPSHOT_ASSET_BYTES) return;
+
+        const mime = asset.contentType.split(';')[0].trim().toLowerCase();
+        if (candidate.kind === 'css' || mime.includes('text/css')) {
+          assetBytesUsed += asset.buffer.byteLength;
+          stylesheets.set(candidate.absoluteUrl, asset.buffer.toString('utf8'));
+        } else if (mime.startsWith('image/')) {
+          assetBytesUsed += asset.buffer.byteLength;
+          const safeMime = /^image\/[a-z0-9.+-]+$/i.test(mime) ? mime : 'image/png';
+          binaryDataUris.set(
+            candidate.absoluteUrl,
+            `data:${safeMime};base64,${asset.buffer.toString('base64')}`,
+          );
+        }
+      } catch {
+        // Skip unreachable assets gracefully so the mirror still succeeds
+      }
+    });
+
+    // Fetch a few CSS url() background images / icons referenced inside mirrored stylesheets
+    const cssSubAssets: string[] = [];
+    for (const [cssUrl, cssText] of stylesheets.entries()) {
+      for (const sub of extractCssAssetUrls(cssText, cssUrl, 6)) {
+        if (!binaryDataUris.has(sub) && cssSubAssets.length < 8) {
+          cssSubAssets.push(sub);
+        }
+      }
+    }
+
+    if (cssSubAssets.length > 0 && assetBytesUsed < MAX_MIRROR_SNAPSHOT_ASSET_BYTES) {
+      await runWithConcurrency(cssSubAssets, 4, async (subUrl) => {
+        if (assetBytesUsed >= MAX_MIRROR_SNAPSHOT_ASSET_BYTES) return;
+        try {
+          const asset = await fetchExternalResource(subUrl);
+          if (asset.status !== 200 || asset.buffer.byteLength === 0) return;
+          if (asset.buffer.byteLength > MAX_SINGLE_ASSET_BYTES) return;
+          if (assetBytesUsed + asset.buffer.byteLength > MAX_MIRROR_SNAPSHOT_ASSET_BYTES) return;
+          const mime = asset.contentType.split(';')[0].trim().toLowerCase();
+          if (mime.startsWith('image/') || mime.startsWith('font/')) {
+            assetBytesUsed += asset.buffer.byteLength;
+            binaryDataUris.set(
+              subUrl,
+              `data:${mime};base64,${asset.buffer.toString('base64')}`,
+            );
+          }
+        } catch {
+          // ignore
+        }
+      });
+    }
+
+    const capturedAt = new Date().toISOString();
+    const built = buildSelfContainedMirrorHtml(
+      rawHtml,
+      page.finalUrl,
+      binaryDataUris,
+      stylesheets,
+      capturedAt,
+    );
+
+    const id = crypto.randomUUID().toLowerCase();
+    const snapshotBuf = Buffer.from(built.html, 'utf8');
+    const domain = extractSafeHostname(page.finalUrl);
+    const carbonSavedGrams = Number(
+      (0.18 + Math.min(0.6, built.adsBlocked * 0.04 + built.assetsInlined * 0.015)).toFixed(2),
+    );
+
+    const meta: MirrorSnapshotMeta = {
+      id,
+      url: rawUrl,
+      finalUrl: page.finalUrl,
+      title: built.title || domain,
+      domain,
+      createdAt: capturedAt,
+      bytes: snapshotBuf.byteLength,
+      originalBytes: page.buffer.byteLength + assetBytesUsed,
+      assetsMirrored: built.assetsInlined,
+      assetsTotal: candidates.length,
+      adsBlocked: built.adsBlocked,
+      carbonSavedGrams,
+    };
+
+    ensureMirrorDir();
+    fs.writeFileSync(getMirrorFilePath(id), snapshotBuf);
+    const nextIndex = pruneMirrorStore([meta, ...readMirrorIndex()]);
+    writeMirrorIndex(nextIndex);
+
+    res.status(201).json(meta);
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Unable to mirror website.';
+    res.status(502).json({ error: message });
+  }
+}
+
+function handleListMirrors(_req: Request, res: Response) {
+  const items = readMirrorIndex().sort(
+    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+  );
+  res.json({ mirrors: items });
+}
+
+function handleGetMirrorHtml(req: Request, res: Response) {
+  const id = typeof req.params.id === 'string' ? req.params.id.trim().toLowerCase() : '';
+  if (!isValidMirrorId(id)) {
+    res.status(400).send('Invalid mirror ID.');
+    return;
+  }
+
+  const filePath = getMirrorFilePath(id);
+  if (!fs.existsSync(filePath)) {
+    res.status(404).send('Mirror snapshot not found or expired.');
+    return;
+  }
+
+  const isDownload = req.query.download === '1';
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+
+  if (isDownload) {
+    const meta = readMirrorIndex().find((m) => m.id === id);
+    const filename = buildMirrorFilename(meta?.domain ?? 'site', meta?.title);
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+  }
+
+  res.sendFile(filePath);
+}
+
+function handleDeleteMirror(req: Request, res: Response) {
+  const id = typeof req.params.id === 'string' ? req.params.id.trim().toLowerCase() : '';
+  if (!isValidMirrorId(id)) {
+    res.status(400).json({ error: 'Invalid mirror ID.' });
+    return;
+  }
+
+  try {
+    const filePath = getMirrorFilePath(id);
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
+    const next = readMirrorIndex().filter((m) => m.id !== id);
+    writeMirrorIndex(next);
+    res.json({ ok: true, id });
+  } catch {
+    res.status(500).json({ error: 'Failed to delete mirror snapshot.' });
+  }
+}
+
 async function startServer() {
   const app = express();
+  const server = http.createServer(app);
+  const vmManager = new VmSessionManager(assertPublicHttpUrl);
+
   app.use(express.json({ limit: '16kb' }));
 
   app.post('/api/search', handleLiveSearch);
   app.post('/api/images', handleLiveImageSearch);
   app.post('/api/youtube', handleLiveYouTubeSearch);
+  app.post('/api/mirror', handleCreateMirror);
+  app.get('/api/mirrors', handleListMirrors);
+  app.get('/api/mirrors/:id', handleGetMirrorHtml);
+  app.delete('/api/mirrors/:id', handleDeleteMirror);
+  app.get('/api/vm/status', (_req, res) => {
+    res.json(vmManager.getStatus());
+  });
   app.options('/api/proxy', (_req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
@@ -874,6 +1183,29 @@ async function startServer() {
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
+  });
+
+  // WebSocket server for Puppeteer Live VM video frames, live PCM audio, and input events
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
+
+  server.on('upgrade', (req, socket, head) => {
+    try {
+      const reqUrl = new URL(req.url || '/', `http://localhost:${PORT}`);
+      if (reqUrl.pathname !== '/api/vm/ws') {
+        return; // Let Vite/other handlers manage unrelated upgrades
+      }
+      const rawSessionId = (reqUrl.searchParams.get('sessionId') || '').trim().toLowerCase();
+      const targetUrl = (reqUrl.searchParams.get('url') || '').trim();
+      const safeSessionId = /^[a-z0-9-]{6,64}$/.test(rawSessionId)
+        ? rawSessionId
+        : crypto.randomUUID().toLowerCase();
+
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        void vmManager.attachWebSocket(ws, safeSessionId, targetUrl || 'https://example.com');
+      });
+    } catch {
+      socket.destroy();
+    }
   });
 
   if (!IS_PROD) {
@@ -893,9 +1225,17 @@ async function startServer() {
     }
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  server.listen(PORT, '0.0.0.0', () => {
     console.log(`Chrome Eco server listening on http://localhost:${PORT}`);
   });
+
+  const shutdown = () => {
+    void vmManager.closeAll().finally(() => {
+      server.close(() => process.exit(0));
+    });
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
 }
 
 startServer().catch((err) => {

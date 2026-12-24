@@ -71,7 +71,11 @@ export function estimateTabCarbonPerMin(url: string, adBlockerEnabled: boolean):
 
   if (normalized.startsWith('chrome://newtab')) {
     baseRate = 0.04;
-  } else if (normalized.startsWith('chrome://settings') || normalized.startsWith('chrome://carbon')) {
+  } else if (
+    normalized.startsWith('chrome://settings') ||
+    normalized.startsWith('chrome://carbon') ||
+    normalized.startsWith('chrome://mirrors')
+  ) {
     baseRate = 0.06;
   } else if (normalized.startsWith('chrome://receipts')) {
     baseRate = 0.08;
@@ -220,6 +224,9 @@ export function parseOmniboxInput(rawInput: string): ParsedNavigation {
   }
   if (lower === 'chrome://carbon' || lower === 'carbon' || lower === 'chrome://tabs') {
     return { kind: 'carbon', url: 'chrome://carbon', title: 'Tab Carbon & Hibernation' };
+  }
+  if (lower === 'chrome://mirrors' || lower === 'mirrors') {
+    return { kind: 'mirrors', url: 'chrome://mirrors', title: 'Website Mirrors' };
   }
   if (lower === 'chrome://settings' || lower === 'settings') {
     return { kind: 'settings', url: 'chrome://settings', title: 'Settings' };

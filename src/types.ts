@@ -6,6 +6,7 @@ export type TabKind =
   | 'receipts'
   | 'ecoshop'
   | 'carbon'
+  | 'mirrors'
   | 'settings'
   | 'webpage';
 

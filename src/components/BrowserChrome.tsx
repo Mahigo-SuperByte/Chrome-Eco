@@ -454,6 +454,7 @@ export function BrowserChrome({
                 {[
                   { label: 'New Tab', url: 'chrome://newtab' },
                   { label: 'Tab Carbon & Hibernation', url: 'chrome://carbon' },
+                  { label: 'Website Mirrors', url: 'chrome://mirrors' },
                   { label: 'Monthly Financial Receipts', url: 'chrome://receipts' },
                   { label: 'EcoShop Tree-Back', url: 'chrome://ecoshop' },
                   { label: 'Settings', url: 'chrome://settings' },
