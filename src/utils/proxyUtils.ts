@@ -1,4 +1,4 @@
-import { decodeHtmlEntities, sanitizeExternalUrl } from './searchUtils';
+import { decodeHtmlEntities, sanitizeExternalUrl } from './searchUtils.ts';
 
 const TRACKER_DOMAINS = [
   'doubleclick.net',

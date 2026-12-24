@@ -1,4 +1,4 @@
-import { sanitizeExternalUrl } from './searchUtils';
+import { sanitizeExternalUrl } from './searchUtils.ts';
 
 export interface YouTubeVideoItem {
   videoId: string;
